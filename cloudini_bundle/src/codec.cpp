@@ -6,6 +6,7 @@
 #include <array>
 #include <bit>
 #include <cloudini_lib/cloudini.hpp>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <unordered_map>
@@ -43,9 +44,58 @@ Bytes expand(const Bytes& src, size_t size) {
   return dst;
 }
 
+// V3 predicts and shares integer grid coordinates. Delay conversion to metres
+// until all references have been resolved, including affine corrections.
+bool gridLayout(const Cloud& c) {
+  if (c.is_bigendian || std::endian::native != std::endian::little || !sizeOf(c) || c.point_step < 12 ||
+      c.row_step != uint64_t(c.width) * c.point_step || c.fields.size() < 3) {
+    return false;
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    auto& f = c.fields[i];
+    if (f.name.size() != 1 || f.name[0] != "xyz"[i] || f.offset != 4 * i || f.datatype != 7 || f.count != 1) {
+      return false;
+    }
+  }
+  return std::all_of(c.fields.begin() + 3, c.fields.end(), [](auto& f) { return f.offset >= 12; });
+}
+bool quantize(Cloud& c, double step) {
+  for (size_t p = 0; p < c.data.size(); p += c.point_step) {
+    for (size_t j = p; j < p + 12; j += 4) {
+      float x;
+      std::memcpy(&x, c.data.data() + j, 4);
+      double q = std::round(double(x) / step);
+      // Grid indices must survive FLOAT32 storage and native Cloudini v6 coding exactly.
+      if (!std::isfinite(q) || std::abs(q) > 8388607 || std::abs(q * step) > std::numeric_limits<float>::max()) {
+        return false;
+      }
+      float cell = q == 0 ? 0.f : float(q);
+      std::memcpy(c.data.data() + j, &cell, 4);
+    }
+  }
+  return true;
+}
+void restoreMetres(Cloud& c, double step) {
+  if (!gridLayout(c)) {
+    throw std::runtime_error("Invalid quantized layout");
+  }
+  for (size_t p = 0; p < c.data.size(); p += c.point_step) {
+    for (size_t j = p; j < p + 12; j += 4) {
+      float q;
+      std::memcpy(&q, c.data.data() + j, 4);
+      if (!std::isfinite(q) || std::abs(q) > 8388607 || std::trunc(q) != q ||
+          std::abs(q * step) > std::numeric_limits<float>::max()) {
+        throw std::runtime_error("Invalid grid cell");
+      }
+      float x = float(q * step);
+      std::memcpy(c.data.data() + j, &x, 4);
+    }
+  }
+}
+
 // Derive the same header on both ends. Use opaque Zstd for row padding,
 // arrays, overlapping fields and other layouts outside this profile.
-std::optional<Cloudini::EncodingInfo> profile(const Cloud& c) {
+std::optional<Cloudini::EncodingInfo> profile(const Cloud& c, bool grid) {
   if (!sizeOf(c) || c.is_bigendian || c.point_step > 256 || c.row_step != c.width * c.point_step) {
     return {};
   }
@@ -65,13 +115,28 @@ std::optional<Cloudini::EncodingInfo> profile(const Cloud& c) {
     info.fields.push_back({f.name, offset, type, {}});
     offset += Cloudini::SizeOf(type);
   }
+  // PCL PointXYZ commonly includes a fourth, unnamed word. Encode each
+  // trailing byte explicitly so native v6 preserves padding as well.
+  while (grid && offset < c.point_step && c.point_step - offset <= 16) {
+    info.fields.push_back({"_pad" + std::to_string(offset), offset, Cloudini::FieldType::UINT8, {}});
+    ++offset;
+  }
   if (offset != c.point_step) {
     return {};
+  }
+  if (grid) {
+    if (!gridLayout(c)) {
+      throw std::runtime_error("Invalid lossy profile");
+    }
+    info.encoding_opt = Cloudini::EncodingOptions::LOSSY;
+    for (size_t axis = 0; axis < 3; ++axis) {
+      info.fields[axis].resolution = 1.f;
+    }
   }
   return info;
 }
 
-Entry independent(const std::string& topic, const Cloud& c) {
+Entry independent(const std::string& topic, const Cloud& c, bool grid) {
   if (c.data.size() != sizeOf(c)) {
     throw std::runtime_error("Invalid data length");
   }
@@ -79,7 +144,7 @@ Entry independent(const std::string& topic, const Cloud& c) {
   e.topic = topic;
   e.layout = c;
   Bytes{}.swap(e.layout.data);
-  if (auto info = profile(c)) {
+  if (auto info = profile(c, grid)) {
     e.mode = Entry::CLOUDINI;
     Cloudini::PointcloudEncoder encoder(*info);
     e.payload.resize(Cloudini::MaxCompressedSize(*info, sizeOf(c) / c.point_step, false));
@@ -177,7 +242,9 @@ struct Firing {
 };
 
 // A prediction is an XOR operation and is its own inverse.
-void apply(Bytes& data, const Cloud& c, const Cloud& base, const Refs& refs, const std::optional<Transform>& matrix) {
+void apply(
+    Bytes& data, const Cloud& c, const Cloud& base, const Refs& refs, const std::optional<Transform>& matrix,
+    bool grid) {
   Geometry src(base), dst(c);
   for (size_t i = 0; i < refs.size(); ++i) {
     uint32_t ref = refs[i];
@@ -189,7 +256,7 @@ void apply(Bytes& data, const Cloud& c, const Cloud& base, const Refs& refs, con
     if (matrix) {
       correct(
           point, base.data.data() + size_t(ref - 1) * base.point_step, std::min(c.point_step, base.point_step), *matrix,
-          src.offsets, dst.offsets);
+          src.offsets, dst.offsets, grid);
     }
   }
 }
@@ -216,12 +283,12 @@ Bytes references(const Refs& refs, size_t total, bool ordered) {
 
 void candidate(
     Entry& entry, const Cloud& c, const Cloud& base, uint32_t index, const Refs& refs,
-    const std::optional<Transform>& matrix) {
+    const std::optional<Transform>& matrix, bool grid) {
   bool ordered = refs.front() && std::adjacent_find(refs.begin(), refs.end(), std::greater_equal<>()) == refs.end();
   auto block = references(refs, base.data.size() / base.point_step, ordered);
   uint8_t flags = ordered ? bitmap : 0;
   Bytes diff = c.data;
-  apply(diff, c, base, refs, matrix);
+  apply(diff, c, base, refs, matrix, grid);
   if (std::any_of(diff.begin(), diff.end(), [](uint8_t b) { return b != 0; })) {
     flags |= residuals;
     // Group bytes by field position. Unchanged fields become long runs of zeros.
@@ -304,7 +371,7 @@ struct Index {
   }
 
   Index(const Cloud& c, uint32_t i) : base(c), index(i), geometry(c), firing(c) {}
-  void tryDelta(Entry& entry, const Cloud& c) {
+  void tryDelta(Entry& entry, const Cloud& c, bool grid) {
     Geometry g(c);
     if (!geometry.valid || !g.valid || c.is_bigendian != base.is_bigendian || c.header.stamp != base.header.stamp ||
         c.point_step > 256 || base.point_step > 256) {
@@ -344,6 +411,13 @@ struct Index {
           }
         }
       }
+      // Quantization can collapse several returns onto one XYZ key.
+      if (grid && timed && refs[i] && firing.key(&base.data[size_t(refs[i] - 1) * base.point_step]) != other.key(p)) {
+        auto id = byTime(other, p, next, total);
+        if (id) {
+          refs[i] = id;
+        }
+      }
       if (!refs[i] && timed) {
         refs[i] = byTime(other, p, next, total);
         if (refs[i]) {
@@ -358,17 +432,17 @@ struct Index {
     if (!matched) {
       return;
     }
-    candidate(entry, c, base, index, refs, {});
+    candidate(entry, c, base, index, refs, {}, grid);
     if (used_time && !base.is_bigendian && std::endian::native == std::endian::little) {
       auto matrix = fit(base, c, refs, geometry.offsets, g.offsets);
       if (matrix) {
-        candidate(entry, c, base, index, refs, matrix);
+        candidate(entry, c, base, index, refs, matrix, grid);
       }
     }
   }
 };
 
-void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std::vector<Cloud>& result) {
+void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std::vector<Cloud>& result, bool grid) {
   if (e.payload.size() < prefix) {
     throw std::runtime_error("Short delta");
   }
@@ -429,16 +503,22 @@ void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std
       }
     }
   }
-  apply(c.data, c, base, refs, matrix);
+  apply(c.data, c, base, refs, matrix, grid);
 }
 }  // namespace
 
-msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases) {
+msg::Bundle pack(
+    const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution) {
+  if (!std::isfinite(resolution) || resolution < 0) {
+    throw std::invalid_argument("Invalid resolution");
+  }
   if (topics.size() != clouds.size()) {
     throw std::runtime_error("Topic count mismatch");
   }
   msg::Bundle bundle;
-  bundle.version = 2;
+  bundle.version = resolution > 0 ? 3 : 2;
+  Cloud::ConstSharedPtr parent;
+  bool parent_grid = false;
   if (bases.empty() || bases.front() != 0 || bases.back() >= clouds.size() ||
       std::adjacent_find(bases.begin(), bases.end(), std::greater_equal<>()) != bases.end()) {
     throw std::runtime_error("Invalid base order");
@@ -452,11 +532,31 @@ msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds, c
     if (!clouds[i]) {
       continue;
     }
-    auto entry = independent(topics[i], *clouds[i]);
+    auto cloud = clouds[i];
+    if (sizeOf(*cloud) != cloud->data.size()) {
+      throw std::runtime_error("Invalid data length");
+    }
+    bool grid = false;
+    if (resolution > 0 && gridLayout(*cloud)) {
+      auto copy = std::make_shared<Cloud>(*cloud);
+      if (quantize(*copy, resolution)) {
+        grid = true;
+        cloud = std::move(copy);
+      }
+    }
+    auto entry = independent(topics[i], *cloud, grid);
     if (is_base) {
-      index.emplace(*clouds[i], bundle.entries.size());
-    } else if (index) {
-      index->tryDelta(entry, *clouds[i]);
+      parent = cloud;
+      parent_grid = grid;
+      index.emplace(*parent, bundle.entries.size());
+    } else if (index && parent_grid == grid) {
+      index->tryDelta(entry, *cloud, grid);
+    }
+    if (bundle.version == 3) {
+      uint64_t bits = std::bit_cast<uint64_t>(grid ? resolution : 0.);
+      for (int b = 0; b < 8; ++b) {
+        entry.payload.push_back(uint8_t(bits >> (8 * b)));
+      }
     }
     bundle.entries.push_back(std::move(entry));
   }
@@ -464,18 +564,39 @@ msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds, c
 }
 
 std::vector<Cloud> unpack(const msg::Bundle& bundle) {
-  if ((bundle.version != 1 && bundle.version != 2) || bundle.entries.empty()) {
+  if ((bundle.version < 1 || bundle.version > 3) || bundle.entries.empty()) {
     throw std::runtime_error("Invalid bundle");
   }
   std::vector<Cloud> result;
-  for (auto& e : bundle.entries) {
+  std::vector<double> steps;
+  for (auto& source : bundle.entries) {
+    std::optional<Entry> stripped;
+    double step = 0;
+    if (bundle.version == 3) {
+      if (source.payload.size() < 8) {
+        throw std::runtime_error("Missing grid resolution");
+      }
+      uint64_t bits = 0;
+      auto n = source.payload.size() - 8;
+      for (int b = 0; b < 8; ++b) {
+        bits |= uint64_t(source.payload[n + b]) << (8 * b);
+      }
+      step = std::bit_cast<double>(bits);
+      if (!std::isfinite(step) || step < 0) {
+        throw std::runtime_error("Invalid grid resolution");
+      }
+      stripped.emplace(source);
+      stripped->payload.resize(n);
+      steps.push_back(step);
+    }
+    auto& e = stripped ? *stripped : source;
     if (!e.layout.data.empty()) {
       throw std::runtime_error("Unexpected layout data");
     }
     Cloud c = e.layout;
     size_t n = sizeOf(c);
     if (e.mode == Entry::CLOUDINI) {
-      auto info = profile(c);
+      auto info = profile(c, step > 0);
       if (!info) {
         throw std::runtime_error("Bad Cloudini layout");
       }
@@ -484,8 +605,8 @@ std::vector<Cloud> unpack(const msg::Bundle& bundle) {
       decoder.decode(*info, {e.payload.data(), e.payload.size()}, Cloudini::BufferView(c.data.data(), n));
     } else if (e.mode == Entry::ZSTD) {
       c.data = expand(e.payload, n);
-    } else if (e.mode == Entry::DELTA && bundle.version == 2) {
-      restoreDelta(c, e, bundle, result);
+    } else if (e.mode == Entry::DELTA && bundle.version >= 2) {
+      restoreDelta(c, e, bundle, result, step > 0);
     } else if (e.mode == Entry::DELTA && !result.empty()) {
       auto& base = result.front();
       if (!Geometry(c).valid || !Geometry(base).valid || c.point_step < 4 || base.point_step < 4) {
@@ -505,6 +626,11 @@ std::vector<Cloud> unpack(const msg::Bundle& bundle) {
       throw std::runtime_error("Invalid entry mode");
     }
     result.push_back(std::move(c));
+  }
+  for (size_t i = 0; i < steps.size(); ++i) {
+    if (steps[i] > 0) {
+      restoreMetres(result[i], steps[i]);
+    }
   }
   return result;
 }

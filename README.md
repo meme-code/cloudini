@@ -1,4 +1,4 @@
-**ROS 2 multi-topic compression** — [Share one LiDAR scan across derived PointCloud2 topics](cloudini_bundle/README.md) and restore each topic losslessly.
+**ROS 2 multi-topic compression** — [Share one LiDAR scan across derived PointCloud2 topics](cloudini_bundle/README.md) with lossless or configurable lossy XYZ compression.
 
 | | |
 |---|---|

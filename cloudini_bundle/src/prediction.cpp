@@ -53,7 +53,7 @@ std::optional<Transform> fit(
 // encoder and decoder identical on IEEE-754 hosts with round-to-nearest.
 void correct(
     uint8_t* point, const uint8_t* base, size_t overlap, const Transform& matrix, const Offsets& xyz,
-    const Offsets& dest) {
+    const Offsets& dest, bool grid) {
   auto v = read(base, xyz);
   if (!v.allFinite()) {
     return;
@@ -66,7 +66,13 @@ void correct(
     if (!std::isfinite(x) || std::abs(x) > std::numeric_limits<float>::max()) {
       continue;
     }
+    if (grid) {
+      x = std::round(x);
+    }
     float predicted = static_cast<float>(x);
+    if (grid && predicted == 0) {
+      predicted = 0.f;
+    }
     uint8_t bytes[4];
     std::memcpy(bytes, &predicted, 4);
     for (int k = 0; k < 4; ++k) {

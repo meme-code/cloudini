@@ -1,7 +1,9 @@
 #include <zstd.h>
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 
 #include "codec.hpp"
@@ -82,6 +84,44 @@ int main() {
   check(unpack(deskew).at(1) == *body);
   std::cout << "Synthetic affine residual bytes " << e.payload.size() << " independent "
             << packet.entries[2].payload.size() << "\n";
+  // A derived view is snapped exactly once, even with a fitted predictor.
+  auto lossy = pack(topics, {raw, raw, body, body}, {0}, 0.01);
+  check(lossy.version == 3 && lossy.entries[1].mode == Entry::DELTA && lossy.entries[2].mode == Entry::DELTA);
+  auto decoded = unpack(lossy);
+  check(decoded == unpack(pack(topics, {raw, raw, body, body}, {0, 1, 2, 3}, 0.01)));
+  for (size_t i = 0; i < decoded.size(); ++i) {
+    auto expected = i < 2 ? *raw : *body;
+    for (size_t p = 0; p < expected.data.size(); p += 26) {
+      for (size_t j = p; j < p + 12; j += 4) {
+        float x;
+        std::memcpy(&x, &expected.data[j], 4);
+        float y = float(std::round(double(x) / 0.01) * 0.01);
+        if (y == 0) {
+          y = 0;
+        }
+        std::memcpy(&expected.data[j], &y, 4);
+      }
+    }
+    check(decoded[i] == expected);
+  }
+  auto invalid = std::make_shared<Cloud>(*raw);
+  uint32_t nan = 0x7fc12345;
+  std::memcpy(invalid->data.data(), &nan, 4);
+  auto fallback = pack({"/invalid", "/view"}, {invalid, raw}, {0}, 0.01);
+  check(unpack(fallback) == std::vector<Cloud>{*invalid, decoded[0]});
+  check(unpack(pack({"/fine"}, {raw}, {0}, 1e-15))[0] == *raw);
+  auto broken = lossy;
+  broken.entries.front().payload.resize(7);
+  reject(broken);
+  std::fill_n(lossy.entries[0].payload.end() - 8, 8, 0xff);
+  reject(lossy);
+  for (double bad : {-1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+    try {
+      pack({"/invalid"}, {raw}, {0}, bad);
+      check(false);
+    } catch (const std::invalid_argument&) {}
+  }
+
   // Repeated firing keys, a literal and changed reflectivity.
   std::copy_n(body->data.begin() + 16, 10, body->data.begin() + 42);
   body->data[70] ^= 1;

@@ -1,4 +1,6 @@
 #include <chrono>
+#include <cmath>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <numeric>
@@ -33,6 +35,13 @@ size_t wire(const msg::Bundle& b) {
   return out.size();
 }
 int main(int argc, char** argv) {
+  double resolution = 0, max_error = 0;
+  if (argc > 3 && std::string(argv[1]) == "--resolution") {
+    resolution = std::stod(argv[2]);
+    argc -= 2;
+    argv += 2;
+    check(std::string(argv[1]) == "--six" || std::string(argv[1]) == "--obb");
+  }
   bool obb = argc > 2 && std::string(argv[1]) == "--obb";
   if (obb || (argc > 2 && std::string(argv[1]) == "--six")) {
     std::vector<std::string> names = {"/livox/lidar",           "/lidar/points_cropped",
@@ -58,13 +67,28 @@ int main(int argc, char** argv) {
         group.push_back(readCloud(argv[i + j]));
       }
       auto start = std::chrono::steady_clock::now();
-      auto bundle = pack(names, group, bases);
+      auto bundle = pack(names, group, bases, resolution);
       elapsed += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-      auto independent = pack(names, group, all);
+      auto independent = pack(names, group, all, resolution);
       auto out = unpack(bundle);
+      check(out == unpack(independent));
       shared += wire(bundle);
       full += wire(independent);
       for (int j = 0; j < count; ++j) {
+        if (resolution > 0) {
+          auto& original = *group[j];
+          for (size_t p = 0; p < original.data.size(); p += original.point_step) {
+            for (size_t axis = 0; axis < 12; axis += 4) {
+              float x, y;
+              std::memcpy(&x, &original.data[p + axis], 4);
+              std::memcpy(&y, &out[j].data.at(p + axis), 4);
+              double err = std::abs(double(x) - y);
+              max_error = std::max(max_error, err);
+              check(err <= resolution / 2 + std::abs(y) * std::numeric_limits<float>::epsilon());
+            }
+            std::memcpy(&out[j].data[p], &original.data[p], 12);
+          }
+        }
         check(group[0]->header.stamp == group[j]->header.stamp && out.at(j) == *group[j]);
         before[j] += independent.entries[j].payload.size();
         auto& entry = bundle.entries[j];
@@ -81,7 +105,7 @@ int main(int argc, char** argv) {
                 << masks[j] << " affine " << transforms[j] << "\n";
     }
     std::cout << argv[1] << " mean pack ms " << elapsed * count / (argc - 2) << " full " << full << " shared " << shared
-              << "\n";
+              << " max_error_m " << max_error << "\n";
     return 0;
   }
   if (argc > 2) {

@@ -1,3 +1,4 @@
+#include <cmath>
 #include <map>
 #include <rclcpp/rclcpp.hpp>
 #include <set>
@@ -22,12 +23,13 @@ class BundleNode : public rclcpp::Node {
   rclcpp::Subscription<Bundle>::SharedPtr subscriber_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::chrono::milliseconds timeout_{100};
+  double resolution_ = 0;
   size_t capacity_ = 16;
 
   void flush(int64_t key) {
     auto group = pending_.extract(key);
     try {
-      publisher_->publish(pack(topics_, group.mapped().clouds, bases_));
+      publisher_->publish(pack(topics_, group.mapped().clouds, bases_, resolution_));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -104,6 +106,10 @@ class BundleNode : public rclcpp::Node {
       optional_ = indices("optional_topics");
       if (optional_.size() == topics_.size()) {
         throw std::runtime_error("Need a required topic");
+      }
+      resolution_ = declare_parameter<double>("resolution", 0.0);
+      if (!std::isfinite(resolution_) || resolution_ < 0) {
+        throw std::runtime_error("Expected finite nonnegative resolution in metres");
       }
       auto ms = declare_parameter<int>("timeout_ms", 100);
       auto capacity = declare_parameter<int>("max_pending", 16);

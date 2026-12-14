@@ -31,6 +31,40 @@ ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_decoder \
 This publishes e.g. `/restored/lidar/points`. Use the same absolute topic list
 on both sides. Keep restored names separate from the encoder inputs.
 
+## Optional lossy XYZ compression
+
+Set the encoder's `resolution` to the grid spacing in metres. The default
+`0.0` preserves the original bytes. A positive value applies to all eligible
+clouds in a scan. For a 1 mm grid use the following command.
+
+```bash
+ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_encoder \
+  -p topics:="[/livox/lidar, /lidar/points_cropped, /lidar/points_filtered]" \
+  -p resolution:=0.001
+```
+
+Use `0.01` for a 1 cm grid. The maximum rounding error per axis is half
+the grid spacing plus FLOAT32 reconstruction rounding. Points retain their
+order, including points that land in the same cell. Timestamps, intensity,
+labels, other fields and padding retain their original bytes. The decoder
+reads the spacing from the bundle. Upgrade the decoder before enabling lossy
+encoding. Older decoders reject version 3.
+
+The encoder requires packed little-endian rows with scalar FLOAT32 x, y, z
+as the first three fields at offsets 0, 4 and 8. It falls back to lossless
+for an entire entry if this layout is unavailable, any XYZ is nonfinite,
+a grid index exceeds ±8,388,607, or reconstruction would overflow FLOAT32.
+A fallback entry and a quantized entry do not share point references.
+
+Version 3 appends an eight-byte little-endian binary64 spacing to each
+payload (zero for lossless fallback). Coordinates are rounded to integer
+cell indices before sharing, with ties away from zero. Native Cloudini v6
+encodes those indices with unit resolution for supported layouts, including
+up to 16 trailing padding bytes. Other quantized layouts use Zstd. Affine
+predictions are rounded in grid units. The decoder restores metres once,
+after resolving all references, so dependent views accumulate no extra
+quantization error.
+
 ## Two coordinate frames on one output
 
 List each base followed by its views. The first topic always starts a group.
@@ -91,7 +125,7 @@ increase the total size.
   and explicit fused multiply-adds. This mode requires little-endian
   IEEE-754 floats and doubles with default round-to-nearest. No TF or IMU
   is needed for decoding. The fit has no calibration meaning.
-* The ROS fields are unchanged. The new decoder also reads version 1.
+* The ROS fields are unchanged. The decoder reads versions 1, 2 and 3.
   Upgrade readers before deploying v2 writers. Each message is self-contained.
   Exact scan stamps remain required. Livox CustomMsg is unsupported.
 
@@ -101,6 +135,7 @@ increase the total size.
 colcon test --packages-select cloudini_bundle
 colcon test-result --verbose
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test/smoke.py
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test/smoke.py --lossy
 build/cloudini_bundle/roundtrip src/cloudini/cloudini_lib/samples/dds_message.bin
 ```
 
@@ -121,4 +156,13 @@ python3 src/cloudini/cloudini_bundle/test/extract.py scan.mcap /tmp/six
 build/cloudini_bundle/roundtrip --six /tmp/six/*.cdr
 python3 src/cloudini/cloudini_bundle/test/extract.py --obb labels.mcap /tmp/labels
 build/cloudini_bundle/roundtrip --obb /tmp/labels/*.cdr
+```
+
+Repeat the comparison with a positive resolution to check the maximum
+per-axis error, byte equality outside XYZ, and identical results with
+sharing enabled and disabled.
+
+```bash
+build/cloudini_bundle/roundtrip --resolution 0.001 --six /tmp/six/*.cdr
+build/cloudini_bundle/roundtrip --resolution 0.01 --obb /tmp/labels/*.cdr
 ```
