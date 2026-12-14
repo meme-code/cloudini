@@ -1,4 +1,4 @@
-**ROS 2 multi-topic compression** — [Share one LiDAR scan across derived PointCloud2 topics](cloudini_bundle/README.md) with lossless or configurable lossy XYZ compression.
+**ROS 2 multi-topic compression** — [Share one LiDAR scan across derived PointCloud2 topics](cloudini_bundle/README.md) with lossless or configurable lossy XYZ compression. [Process shared fixed-point views](cloudini_bundle/README.md#lazy-shared-views) directly in C++20.
 
 | | |
 |---|---|

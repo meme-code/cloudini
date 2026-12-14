@@ -11,17 +11,29 @@ rosidl_generate_interfaces(${PROJECT_NAME} "msg/Entry.msg" "msg/Bundle.msg" "msg
   DEPENDENCIES sensor_msgs)
 rosidl_get_typesupport_target(typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-add_library(bundle_codec STATIC src/codec.cpp src/prediction.cpp src/output.cpp)
+add_library(bundle_codec SHARED src/codec.cpp src/prediction.cpp src/output.cpp)
 target_link_libraries(bundle_codec PRIVATE Eigen3::Eigen)
 target_compile_features(bundle_codec PUBLIC cxx_std_20)
-target_include_directories(bundle_codec PUBLIC src)
+target_include_directories(bundle_codec PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
 target_link_libraries(bundle_codec PUBLIC ${typesupport} ${sensor_msgs_TARGETS}
   cloudini_lib::cloudini_lib ${ZSTD_LIBRARY})
 add_executable(bundle_node src/node.cpp)
 target_link_libraries(bundle_node PRIVATE bundle_codec rclcpp::rclcpp)
+install(DIRECTORY include/ DESTINATION include)
+install(TARGETS bundle_codec EXPORT export_bundle_codec LIBRARY DESTINATION lib)
+ament_export_targets(export_bundle_codec HAS_LIBRARY_TARGET)
+ament_export_dependencies(cloudini_lib sensor_msgs)
 install(TARGETS bundle_node DESTINATION lib/${PROJECT_NAME})
 if(BUILD_TESTING)
   enable_testing()
+  add_executable(views_test test/views.cpp)
+  target_link_libraries(views_test PRIVATE bundle_codec rclcpp::rclcpp)
+  add_test(NAME bundle_views COMMAND views_test)
+  add_executable(views_benchmark test/views_benchmark.cpp)
+  target_link_libraries(views_benchmark PRIVATE bundle_codec rclcpp::rclcpp)
   add_executable(grid_benchmark test/grid_benchmark.cpp)
   target_link_libraries(grid_benchmark PRIVATE bundle_codec rclcpp::rclcpp)
   add_executable(roundtrip test/roundtrip.cpp)

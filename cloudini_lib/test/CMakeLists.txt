@@ -71,3 +71,7 @@ target_link_libraries(header_check PRIVATE cloudini_lib)
 if(PCL_FOUND)
   target_link_libraries(header_check PRIVATE ${PCL_COMMON_LIBRARIES} ${PCL_IO_LIBRARIES})
 endif()
+
+add_executable(processing_test processing_main.cpp)
+target_link_libraries(processing_test PRIVATE cloudini_lib)
+add_test(NAME processing_test COMMAND processing_test)

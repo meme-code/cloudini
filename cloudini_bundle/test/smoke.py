@@ -27,6 +27,8 @@ def stop(process):
 
 def run(stack):
     fixed = next((m for m in ("fixed32", "packed24") if "--"+m in sys.argv), None)
+    selected = "--selected" in sys.argv
+    wanted = [1, 4] if selected else list(range(5))
     lossy = fixed or "--lossy" in sys.argv
     rclpy.init(args=[])
     stack.callback(rclpy.shutdown)
@@ -39,6 +41,8 @@ def run(stack):
         if fixed:
             extra = (["-p", "origin:=[1.0, -2.0, 3.0]", "-p", "residual_mode:=signed"]
                      if mode == "encode" else ["-p", "output_mode:=" + fixed])
+        if selected and mode == "decode":
+            extra += ["-p", "output_topics:=[/filtered,/ground]"]
         process = subprocess.Popen([
             binary, "--ros-args", "-r", "__node:=test_" + mode,
             "-p", "mode:=" + mode, "-p", "topics:=" + str(topics),
@@ -55,7 +59,7 @@ def run(stack):
         node.create_subscription(FixedCloud if fixed else PointCloud2, "/restored" + t, dest.append, 5)
     wait_for(node, lambda: all(p.get_subscription_count() for p in pubs)
              and node.count_subscribers("/cloudini/bundle") >= 2
-             and all(node.count_publishers("/restored" + t) for t in topics))
+             and all(node.count_publishers("/restored" + topics[i]) for i in wanted))
     fields = [PointField(name=name, offset=i*4, datatype=7, count=1)
               for i, name in enumerate(["x", "y", "z", "intensity"])]
     scan = PointCloud2(width=4096, height=1, point_step=16, row_step=65536,
@@ -77,7 +81,7 @@ def run(stack):
     start = time.monotonic()
     for i in [4, 2, 0, 3, 1]:
         pubs[i].publish(scan)
-    wait_for(node, lambda: bundles and all(received[:-1]))
+    wait_for(node, lambda: bundles and all(received[i] for i in wanted))
     assert time.monotonic() - start < 1.4
     def verify(message):
         if not fixed:
@@ -95,8 +99,10 @@ def run(stack):
                 pos = start + j * width
                 assert int.from_bytes(raw[pos:pos+width], "little", signed=True) == xyz[j]-offset
             assert raw[start+3*width:start+c.point_step] == struct.pack("<f", 1.23)
-    for dest in received[:-1]:
-        verify(dest[0])
+    for i in wanted:
+        verify(received[i][0])
+    if selected:
+        assert all(not node.count_publishers("/restored" + t) for i, t in enumerate(topics) if i not in wanted)
     assert [e.mode for e in bundles[0].entries] == [Entry.CLOUDINI, Entry.DELTA, Entry.DELTA, Entry.CLOUDINI, Entry.DELTA]
     assert bundles[0].entries[4].payload[0] == 3
     assert bundles[0].version == (4 if fixed else 3 if lossy else 2)

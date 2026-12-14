@@ -68,6 +68,9 @@ class AdaptiveIntSectionsEncoder {
 };
 
 // Decodes the adaptive sections of the integer fields of `info` that follow its leading lossy float fields.
+void DecodeAdaptiveColumns(
+    const EncodingInfo& info, ConstBufferView& input, std::span<uint8_t*> attributes, size_t count);
+
 void DecodeAdaptiveIntSections(
     const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count);
 

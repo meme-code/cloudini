@@ -24,6 +24,7 @@ class BundleNode : public rclcpp::Node {
   rclcpp::TimerBase::SharedPtr timer_;
   std::chrono::milliseconds timeout_{100};
   Options options_;
+  std::vector<std::string> selected_;
   bool arithmetic_ = false;
   std::vector<rclcpp::Publisher<msg::FixedCloud>::SharedPtr> fixed_;
   double resolution_ = 0;
@@ -67,9 +68,11 @@ class BundleNode : public rclcpp::Node {
         if (it == topics_.end() || !used.insert(i).second) {
           throw std::runtime_error("Unexpected bundle topic");
         }
-        destinations.push_back(i);
+        if (selected_.empty() || std::find(selected_.begin(), selected_.end(), e.topic) != selected_.end()) {
+          destinations.push_back(i);
+        }
       }
-      auto result = decode(bundle, options_);
+      auto result = decodeSelected(bundle, selected_, options_);
       auto& clouds = result.clouds;
       for (size_t i = 0; i < clouds.size(); ++i) {
         if (options_.mode == Output::PointCloud2) {
@@ -160,6 +163,12 @@ class BundleNode : public rclcpp::Node {
         }
       });
     } else if (mode == "decode") {
+      selected_ = declare_parameter<std::vector<std::string>>("output_topics", std::vector<std::string>{});
+      for (auto& t : selected_) {
+        if (std::find(topics_.begin(), topics_.end(), t) == topics_.end()) {
+          throw std::invalid_argument("Unknown output topic " + t);
+        }
+      }
       auto format = declare_parameter<std::string>("output_mode", "pointcloud2");
       if (format == "packed24") {
         options_.mode = Output::Packed24;
@@ -173,11 +182,17 @@ class BundleNode : public rclcpp::Node {
         throw std::runtime_error("Invalid resolution");
       }
       auto prefix = declare_parameter<std::string>("prefix", "/restored");
-      for (auto& topic : topics_) {
+      outputs_.resize(topics_.size());
+      fixed_.resize(topics_.size());
+      for (size_t i = 0; i < topics_.size(); ++i) {
+        auto& topic = topics_[i];
+        if (!selected_.empty() && std::find(selected_.begin(), selected_.end(), topic) == selected_.end()) {
+          continue;
+        }
         if (options_.mode == Output::PointCloud2) {
-          outputs_.push_back(create_publisher<Cloud>(prefix + topic, 5));
+          outputs_[i] = create_publisher<Cloud>(prefix + topic, 5);
         } else {
-          fixed_.push_back(create_publisher<msg::FixedCloud>(prefix + topic, 5));
+          fixed_[i] = create_publisher<msg::FixedCloud>(prefix + topic, 5);
         }
       }
       subscriber_ = create_subscription<Bundle>(stream, 5, [this](Bundle::ConstSharedPtr b) { restore(*b); });

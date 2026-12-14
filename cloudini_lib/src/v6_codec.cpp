@@ -1811,7 +1811,9 @@ bool decodeV6FloatColumnBlocks(
 // The geometry section of a chunk of n points, after its header.
 // Native signed cells for shared LiDAR bundles. Only one axis of history
 // is needed. Masked zeros repeat predictor history but emit an actual zero.
-void decodeGridSection(const V6GeometryHeader& h, ConstBufferView& input, uint8_t* points, size_t stride, size_t n) {
+void decodeGridSection(
+    const V6GeometryHeader& h, ConstBufferView& input, uint8_t* points, size_t stride, size_t n,
+    int32_t** axes = nullptr) {
   if (h.mode == V6GeometryMode::Raw || h.mask == V6MaskKind::NaN) {
     throw std::runtime_error("V6: expected finite predicted grid");
   }
@@ -1837,7 +1839,11 @@ void decodeGridSection(const V6GeometryHeader& h, ConstBufferView& input, uint8_
         } else {
           history[i] = i ? history[i - 1] : 0;
         }
-        std::memcpy(points + i * stride + 4 * axis, &cell, 4);
+        if (axes) {
+          axes[axis][i] = cell;
+        } else {
+          std::memcpy(points + i * stride + 4 * axis, &cell, 4);
+        }
       }
       if (axis < 2 && ptr != end) {
         throw std::runtime_error("V6: invalid grid stream size");
@@ -1951,6 +1957,27 @@ void decodeV6RegularFields(
 }
 
 }  // namespace
+
+void DecodeGridColumns(
+    const EncodingInfo& info, ConstBufferView input, int32_t** axes, std::span<uint8_t*> attributes, size_t n) {
+  const auto header = readV6GeometryHeader(input, n);
+  decodeGridSection(header, input, nullptr, 0, n, axes);
+  // All non-geometry fields in a shared grid have no quantization.
+  for (size_t i = 3; i < info.fields.size(); ++i) {
+    auto field = info.fields[i];
+    if (IsAdaptiveIntType(field.type)) {
+      continue;
+    }
+    field.offset = 0;
+    auto decoder = CreateCompatibleDecoder(info, field);
+    decoder->reset();
+    decoder->decodePoints(input, attributes[i - 3], SizeOf(field.type), n);
+  }
+  DecodeAdaptiveColumns(info, input, attributes, n);
+  if (!input.empty()) {
+    throw std::runtime_error("V6: trailing column bytes");
+  }
+}
 
 void DecodeV6Stage1Chunk(
     const EncodingInfo& info, std::vector<std::unique_ptr<FieldDecoder>>& decoders, ConstBufferView& encoded_view,

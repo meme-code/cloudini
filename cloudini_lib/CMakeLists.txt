@@ -111,6 +111,8 @@ option(CLOUDINI_BUILD_BENCHMARKS "Build benchmarks" ${CLOUDINI_IS_TOP_LEVEL})
 # Use SHARED library when building with ament, STATIC otherwise
 SET(CLOUDINI_SRC
   src/chunk_writer.cpp
+  src/shared.cpp
+  src/processing.cpp
   src/cloudini.cpp
   src/codec_common.cpp
   src/field_encoder.cpp

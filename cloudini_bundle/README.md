@@ -31,6 +31,71 @@ ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_decoder \
 This publishes e.g. `/restored/lidar/points`. Use the same absolute topic list
 on both sides. Keep restored names separate from the encoder inputs.
 
+To publish just the obstacles, add `-p output_topics:="[/lidar/obstacles]"`
+to the decoder. Keep the full `topics` list. An empty selection publishes
+all topics. The node inflates only selected entries and their required bases.
+This works across bundle versions and uses the ordinary record decoder.
+In C++, `decodeSelected(bundle, names, options)` returns the matching entries
+in wire order, skipping absent optional topics.
+
+## Lazy shared views
+
+Enable `-p resolution:=0.001 -p residual_mode:=signed` on the encoder for
+the following 1 mm example. Link the installed C++20 target
+`cloudini_bundle::bundle_codec` after `find_package(cloudini_bundle REQUIRED)`.
+
+```cpp
+#include <cloudini_bundle/codec.hpp>
+
+auto filter(cloudini_bundle::msg::Bundle::ConstSharedPtr message) {
+  auto frame = cloudini_bundle::decodeShared(message);
+  auto points = frame.view("/lidar/obstacles");
+  auto roi = points.cropBox({{-5000, -5000, -2000}, {10000, 5000, 2000}});
+  auto selected = points.select(roi & points.range(10000));
+  auto bins = selected.voxels(50);  // 5 cm cells at 1 mm resolution
+  return frame.materialize("/lidar/obstacles", selected);
+}
+```
+
+The adapter retains the immutable message. The first `view` call decodes
+the topic and its base if needed. Further calls reuse the cached result.
+Exact subsets and permutations with compatible layouts share XYZ and attribute
+columns. Corrections and affine predictions produce separate columns. V6
+decodes directly into columns. Opaque Zstd layouts use temporary record
+storage and expose each byte after XYZ as a column. Materialization restores
+the original schema, stamp, attribute bytes and selected point order.
+It defaults to PointCloud2 and also accepts fixed32 and packed24 options.
+
+The ROS-independent API lives in [shared.hpp](../cloudini_lib/include/cloudini_lib/shared.hpp).
+Build a `Cloudini::Shared::Frame` from entries in wire order, with an owner
+for each compressed byte span. Views retain their columns after the frame
+is released. Native views require little-endian signed v4 grid entries,
+leading XYZ and a stride of 12 to 256 bytes. Use `decodeSelected` for legacy
+bundles, schema-free clouds and nonempty entries that fell back to lossless.
+
+- XYZ uses int32 arrays with signed 24-bit values. Metres equal
+  `origin[axis] + resolution * cell`. Filters take cells relative to that
+  origin. Boxes and heights exclude the upper bound. Range includes the
+  boundary and uses 64-bit squared distances. `bounds()` requires a point.
+- Use `view.each` to visit column indices in topic order. Masks address
+  backing columns. Combine masks from the same storage with `&`, `|` or
+  `-`. Repeated indices count once in a mask and retain their multiplicity
+  in `view.select(mask).size()`. Use `compact()` to copy selected columns.
+- Voxel indices round toward negative infinity. Compare full keys to
+  resolve hash collisions. `occupancy(x0, y0, width, cols, rows)` returns a
+  row-major XY bitmap and ignores points outside the requested rectangle.
+- Automatic dispatch uses AArch64 NEON or x86-64 AVX2 where supported for
+  crop, height, range and dense voxel widths of 50 or powers of two.
+  Other widths and sparse or reordered voxel loops use portable C++.
+  Pass `Cloudini::Shared::Backend::Portable` for a reference run.
+
+With testing enabled, run `build/cloudini_bundle/views_benchmark --six scan_dir/*`
+or use `--obb` with four-topic groups. Supply serialized PointCloud2 files
+in the same order as the roundtrip fixtures. The benchmark checks all three
+outputs against eager decoding, then reports median thread CPU time per group.
+`storageBytes()` counts retained column, mask and index bytes, excluding
+compressed input, temporary buffers, allocator overhead and metadata.
+
 ## Native fixed-point outputs
 
 Build both packages from this checkout. Set `output_mode` on the decoder.

@@ -662,7 +662,7 @@ msg::Bundle pack(
   return bundle;
 }
 
-Decoded decode(const msg::Bundle& bundle, const Options& options) {
+static void validateOptions(const Options& options) {
   if (!std::isfinite(options.resolution) || options.resolution < 0) {
     throw std::invalid_argument("Invalid output resolution");
   }
@@ -673,6 +673,9 @@ Decoded decode(const msg::Bundle& bundle, const Options& options) {
       }
     }
   }
+}
+Decoded decodeSelected(const msg::Bundle& bundle, const std::vector<std::string>& topics, const Options& options) {
+  validateOptions(options);
   if (bundle.version < 1 || bundle.version > 4 || bundle.entries.empty()) {
     throw std::runtime_error("Invalid bundle");
   }
@@ -680,7 +683,51 @@ Decoded decode(const msg::Bundle& bundle, const Options& options) {
   auto& result = decoded.clouds;
   auto& grids = decoded.grids;
   result.reserve(bundle.entries.size());
+  // Keep original entry indices, including when a configured base is absent.
+  std::vector<bool> wanted(bundle.entries.size(), topics.empty()), needed = wanted;
+  if (!topics.empty()) {
+    for (size_t i = 0; i < bundle.entries.size(); ++i) {
+      auto& e = bundle.entries[i];
+      if (std::find(topics.begin(), topics.end(), e.topic) == topics.end()) {
+        continue;
+      }
+      wanted[i] = needed[i] = true;
+      if (e.mode != Entry::DELTA) {
+        continue;
+      }
+      uint32_t base = 0;
+      if (bundle.version > 1) {
+        if (e.payload.size() < 5) {
+          throw std::runtime_error("Short delta");
+        }
+        for (int j = 0; j < 4; ++j) {
+          base |= uint32_t(e.payload[j]) << (8 * j);
+        }
+      }
+      if (base >= i || bundle.entries[base].mode == Entry::DELTA) {
+        throw std::runtime_error("Invalid delta base");
+      }
+      needed[base] = true;
+    }
+  }
   for (auto& source : bundle.entries) {
+    if (!needed[result.size()]) {
+      result.emplace_back();
+      grids.emplace_back();
+      // Preserve the default spacing for empty or lossless selected entries.
+      if (bundle.version >= 3 && source.payload.size() >= (bundle.version == 4 ? 32u : 8u)) {
+        uint64_t bits = 0;
+        for (size_t j = 0; j < 8; ++j) {
+          bits |= uint64_t(source.payload[source.payload.size() - 8 + j]) << (8 * j);
+        }
+        double step = std::bit_cast<double>(bits);
+        if (step > 0 && std::isfinite(step)) {
+          grids.back().resolution = step;
+        }
+      }
+      continue;
+    }
+
     std::span<const uint8_t> payload(source.payload);
     Grid grid;
     if (bundle.version >= 3) {
@@ -780,11 +827,103 @@ Decoded decode(const msg::Bundle& bundle, const Options& options) {
       }
     }
   }
+  size_t keep = 0;
   for (size_t i = 0; i < result.size(); ++i) {
+    if (!wanted[i]) {
+      continue;
+    }
     formatOutput(
         result[i], grids[i], bundle.version == 4 && grids[i].resolution > 0, grids[i].resolution ? options : fallback);
+    if (keep != i) {
+      result[keep] = std::move(result[i]);
+      grids[keep] = grids[i];
+    }
+    ++keep;
   }
+  grids.resize(keep);
+  result.resize(keep);
   return decoded;
+}
+Decoded decode(const msg::Bundle& b, const Options& options) {
+  return decodeSelected(b, {}, options);
+}
+
+namespace {
+std::vector<Cloudini::Shared::Entry> describe(const msg::Bundle::ConstSharedPtr& message) {
+  if (!message || message->version != 4) {
+    throw std::invalid_argument("Shared views require signed v4 bundles");
+  }
+  std::vector<Cloudini::Shared::Entry> entries;
+  for (auto& e : message->entries) {
+    auto& c = e.layout;
+    Cloudini::EncodingInfo info;
+    if (!c.data.empty()) {
+      throw std::runtime_error("Unexpected layout data");
+    }
+    auto layout = c;
+    if (!sizeOf(c) && c.point_step >= 12 && c.point_step <= 256) {
+      layout.width = layout.height = 1;
+      layout.row_step = c.point_step;
+    }
+    if (gridLayout(layout) && layout.point_step <= 256) {
+      auto p = profile(layout, true);
+      if (!p && e.mode != Entry::CLOUDINI) {
+        // Opaque layouts may contain arrays, gaps and aliases. Use one column
+        // per attribute byte and restore the original schema on materialization.
+        layout.fields.resize(3);
+        for (uint32_t offset = 12; offset < layout.point_step; ++offset) {
+          auto& f = layout.fields.emplace_back();
+          f.name = "_byte" + std::to_string(offset);
+          f.offset = offset;
+          f.count = 1;
+          f.datatype = f.UINT8;
+        }
+        p = profile(layout, true);
+      }
+      if (p) {
+        info = std::move(*p);
+        info.width = c.width;
+        info.height = c.height;
+      }
+    }
+    auto& t = c.header.stamp;
+    entries.push_back(
+        {e.topic, int64_t(t.sec) * 1000000000 + t.nanosec, std::move(info),
+         static_cast<Cloudini::Shared::Codec>(e.mode), e.payload, message});
+  }
+  return entries;
+}
+}  // namespace
+SharedBundle::SharedBundle(msg::Bundle::ConstSharedPtr message)
+    : message_(std::move(message)), frame_(describe(message_)) {}
+Cloudini::Shared::View SharedBundle::view(std::string_view topic) const {
+  return frame_.view(topic);
+}
+Cloud SharedBundle::materialize(
+    std::string_view topic, const Cloudini::Shared::View& selection, const Options& options, Grid* output_grid) const {
+  validateOptions(options);
+  auto original = view(topic);
+  if (&original.columns() != &selection.columns() || original.grid() != selection.grid() ||
+      (selection.mask() - original.mask()).count()) {
+    throw std::invalid_argument("Selection does not belong to topic");
+  }
+  auto it = std::find_if(message_->entries.begin(), message_->entries.end(), [&](auto& e) { return e.topic == topic; });
+  auto cloud = it->layout;
+  if (selection.size() != size_t(cloud.width) * cloud.height) {
+    if (selection.size() > UINT32_MAX / cloud.point_step) {
+      throw std::length_error("Too many selected points");
+    }
+    cloud.width = selection.size();
+    cloud.height = 1;
+    cloud.row_step = cloud.width * cloud.point_step;
+  }
+  cloud.data = selection.records();
+  Grid grid{selection.grid().resolution, selection.grid().origin};
+  formatOutput(cloud, grid, true, options);
+  if (output_grid) {
+    *output_grid = grid;
+  }
+  return cloud;
 }
 std::vector<Cloud> unpack(const msg::Bundle& bundle) {
   return decode(bundle).clouds;

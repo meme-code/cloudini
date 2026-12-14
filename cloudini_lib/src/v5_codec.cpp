@@ -1306,6 +1306,14 @@ void AdaptiveIntSectionsEncoder::encodeChunk(
   }
 }
 
+void DecodeAdaptiveColumns(
+    const EncodingInfo& info, ConstBufferView& input, std::span<uint8_t*> attributes, size_t count) {
+  for (auto field : getV5AdaptiveFields(info)) {
+    field.offset = 0;
+    decodeV5AdaptiveIntSection(field, input, attributes[field.field_index - 3], field.bytes_per_value, count);
+  }
+}
+
 void DecodeAdaptiveIntSections(
     const EncodingInfo& info, ConstBufferView& input, uint8_t* points, size_t point_step, size_t count) {
   for (const auto& field : getV5AdaptiveFields(info)) {

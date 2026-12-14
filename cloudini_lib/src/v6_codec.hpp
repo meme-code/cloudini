@@ -59,6 +59,9 @@ void EncodeV6Stage1(
 void BuildV6Decoders(
     const EncodingInfo& info, std::vector<std::unique_ptr<FieldDecoder>>& decoders, size_t& min_encoded_point_bytes);
 
+void DecodeGridColumns(
+    const EncodingInfo& info, ConstBufferView input, int32_t** axes, std::span<uint8_t*> attributes, size_t n);
+
 void DecodeV6Stage1Chunk(
     const EncodingInfo& info, std::vector<std::unique_ptr<FieldDecoder>>& decoders, ConstBufferView& encoded_view,
     BufferView& output_buffer, size_t expected_points, bool cells = false);
