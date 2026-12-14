@@ -9,6 +9,7 @@
   <buildtool_depend>rosidl_default_generators</buildtool_depend>
   <depend>rclcpp</depend>
   <depend>sensor_msgs</depend>
+  <build_depend>eigen</build_depend>
   <depend>cloudini_lib</depend>
   <depend>libzstd-dev</depend>
   <exec_depend>rosidl_default_runtime</exec_depend>

@@ -27,13 +27,14 @@ def run(stack):
     stack.callback(rclpy.shutdown)
     node = rclpy.create_node("bundle_test")
     stack.callback(node.destroy_node)
-    topics = ["/base", "/filtered", "/labels"]
+    topics = ["/base", "/filtered", "/labels", "/body", "/ground", "/optional"]
     binary = get_package_prefix("cloudini_bundle") + "/lib/cloudini_bundle/bundle_node"
     for mode in ["encode", "decode"]:
         process = subprocess.Popen([
             binary, "--ros-args", "-r", "__node:=test_" + mode,
             "-p", "mode:=" + mode, "-p", "topics:=" + str(topics),
-            "-p", "timeout_ms:=300",
+            "-p", "timeout_ms:=1500",
+            "-p", "base_topics:=[/body]", "-p", "optional_topics:=[/optional]",
         ])
         stack.callback(stop, process)
     pubs = [node.create_publisher(PointCloud2, t, 5) for t in topics]
@@ -51,16 +52,19 @@ def run(stack):
     scan = PointCloud2(width=4096, height=1, point_step=16, row_step=65536,
                        fields=fields, data=random.Random(10).randbytes(65536))
     scan.header.stamp.sec = 1
-    for i in [2, 0, 1]:
+    start = time.monotonic()
+    for i in [4, 2, 0, 3, 1]:
         pubs[i].publish(scan)
-    wait_for(node, lambda: bundles and all(received))
-    assert all(dest == [scan] for dest in received)
-    assert [e.mode for e in bundles[0].entries] == [Entry.CLOUDINI, Entry.DELTA, Entry.DELTA]
+    wait_for(node, lambda: bundles and all(received[:-1]))
+    assert time.monotonic() - start < 1.4
+    assert all(dest == [scan] for dest in received[:-1])
+    assert [e.mode for e in bundles[0].entries] == [Entry.CLOUDINI, Entry.DELTA, Entry.DELTA, Entry.CLOUDINI, Entry.DELTA]
+    assert bundles[0].entries[4].payload[0] == 3
     scan.header.stamp.sec = 2
     pubs[1].publish(scan)
     wait_for(node, lambda: len(bundles) == 2 and len(received[1]) == 2)
     assert len(bundles[1].entries) == 1 and received[1][-1] == scan
-    print("Three-topic sharing and missing-base timeout passed")
+    print("Two bases, absent optional topic and missing-base timeout passed")
 
 
 if __name__ == "__main__":

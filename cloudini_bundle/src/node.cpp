@@ -14,6 +14,8 @@ class BundleNode : public rclcpp::Node {
   };
   std::map<int64_t, Group> pending_;
   std::vector<std::string> topics_;
+  std::vector<size_t> bases_{0};
+  std::set<size_t> optional_;
   std::vector<rclcpp::Subscription<Cloud>::SharedPtr> inputs_;
   std::vector<rclcpp::Publisher<Cloud>::SharedPtr> outputs_;
   rclcpp::Publisher<Bundle>::SharedPtr publisher_;
@@ -25,7 +27,7 @@ class BundleNode : public rclcpp::Node {
   void flush(int64_t key) {
     auto group = pending_.extract(key);
     try {
-      publisher_->publish(pack(topics_, group.mapped().clouds));
+      publisher_->publish(pack(topics_, group.mapped().clouds, bases_));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -42,9 +44,12 @@ class BundleNode : public rclcpp::Node {
     }
     auto& group = pending_.try_emplace(key, Group{Clock::now(), Clouds(topics_.size())}).first->second;
     group.clouds[i] = std::move(cloud);
-    if (std::all_of(group.clouds.begin(), group.clouds.end(), [](auto& p) { return bool(p); })) {
-      flush(key);
+    for (size_t k = 0; k < group.clouds.size(); ++k) {
+      if (!group.clouds[k] && !optional_.count(k)) {
+        return;
+      }
     }
+    flush(key);
   }
   void restore(const Bundle& bundle) {
     try {
@@ -53,7 +58,7 @@ class BundleNode : public rclcpp::Node {
       for (auto& e : bundle.entries) {
         auto it = std::find(topics_.begin(), topics_.end(), e.topic);
         size_t i = it - topics_.begin();
-        if (it == topics_.end() || !used.insert(i).second || (e.mode == msg::Entry::DELTA && destinations.at(0) != 0)) {
+        if (it == topics_.end() || !used.insert(i).second) {
           throw std::runtime_error("Unexpected bundle topic");
         }
         destinations.push_back(i);
@@ -81,6 +86,25 @@ class BundleNode : public rclcpp::Node {
     auto stream = declare_parameter<std::string>("bundle_topic", "/cloudini/bundle");
     auto mode = declare_parameter<std::string>("mode", "encode");
     if (mode == "encode") {
+      auto indices = [&](const std::string& name) {
+        auto names = declare_parameter<std::vector<std::string>>(name, std::vector<std::string>{});
+        std::set<size_t> indices;
+        for (auto& topic : names) {
+          auto it = std::find(topics_.begin(), topics_.end(), topic);
+          if (it == topics_.end()) {
+            throw std::runtime_error("Unknown " + name + " topic: " + topic);
+          }
+          indices.insert(it - topics_.begin());
+        }
+        return indices;
+      };
+      auto starts = indices("base_topics");
+      starts.insert(0);
+      bases_.assign(starts.begin(), starts.end());
+      optional_ = indices("optional_topics");
+      if (optional_.size() == topics_.size()) {
+        throw std::runtime_error("Need a required topic");
+      }
       auto ms = declare_parameter<int>("timeout_ms", 100);
       auto capacity = declare_parameter<int>("max_pending", 16);
       if (ms < 1 || capacity < 1) {

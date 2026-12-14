@@ -1,5 +1,7 @@
+#include <chrono>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <rclcpp/serialization.hpp>
 #include <rclcpp/serialized_message.hpp>
@@ -31,6 +33,57 @@ size_t wire(const msg::Bundle& b) {
   return out.size();
 }
 int main(int argc, char** argv) {
+  bool obb = argc > 2 && std::string(argv[1]) == "--obb";
+  if (obb || (argc > 2 && std::string(argv[1]) == "--six")) {
+    std::vector<std::string> names = {"/livox/lidar",           "/lidar/points_cropped",
+                                      "/lidar/points_filtered", "/ground_segmentation/raw_points",
+                                      "/lidar/points_ground",   "/lidar/points_obstacle"};
+    if (obb) {
+      names = {"/livox/lidar", "/lidar/points_ground", "/lidar/points_obstacle", "/lidar/points_unknown"};
+    }
+    int count = names.size();
+    check((argc - 2) % count == 0);
+    std::vector<size_t> bases = {0}, all(count);
+    if (!obb) {
+      bases.push_back(3);
+    }
+    std::iota(all.begin(), all.end(), 0);
+    double elapsed = 0;
+    size_t transforms[6] = {};
+    size_t full = 0, shared = 0;
+    size_t before[6] = {}, after[6] = {}, masks[6] = {}, deltas[6] = {};
+    for (int i = 2; i < argc; i += count) {
+      Clouds group;
+      for (int j = 0; j < count; ++j) {
+        group.push_back(readCloud(argv[i + j]));
+      }
+      auto start = std::chrono::steady_clock::now();
+      auto bundle = pack(names, group, bases);
+      elapsed += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      auto independent = pack(names, group, all);
+      auto out = unpack(bundle);
+      shared += wire(bundle);
+      full += wire(independent);
+      for (int j = 0; j < count; ++j) {
+        check(group[0]->header.stamp == group[j]->header.stamp && out.at(j) == *group[j]);
+        before[j] += independent.entries[j].payload.size();
+        auto& entry = bundle.entries[j];
+        after[j] += entry.payload.size();
+        if (entry.mode == msg::Entry::DELTA) {
+          ++deltas[j];
+          transforms[j] += bool(entry.payload.at(4) & 4);
+          masks[j] += entry.payload.at(4) & 1;
+        }
+      }
+    }
+    for (int j = 0; j < count; ++j) {
+      std::cout << names[j] << " " << before[j] << " -> " << after[j] << " delta " << deltas[j] << " bitmap "
+                << masks[j] << " affine " << transforms[j] << "\n";
+    }
+    std::cout << argv[1] << " mean pack ms " << elapsed * count / (argc - 2) << " full " << full << " shared " << shared
+              << "\n";
+    return 0;
+  }
   if (argc > 2) {
     size_t full = 0, shared = 0, delta = 0, derived = 0, saved = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -100,6 +153,11 @@ int main(int argc, char** argv) {
     return 1;
   } catch (const std::runtime_error&) {}
   b->header.frame_id = "other";
+  for (auto& f : b->fields) {
+    if (f.name == "timestamp") {
+      f.name = "unrelated";
+    }
+  }
   check(pack(topics, {a, b}).entries[1].mode != msg::Entry::DELTA);
   b->row_step += 5;
   b->data.resize(b->row_step);

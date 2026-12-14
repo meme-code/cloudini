@@ -1,3 +1,3 @@
 uint8 version
-# All deltas reference entries[0] in this message only.
+# v1 uses entry zero. v2 includes a base index in each delta payload.
 Entry[] entries

@@ -4,10 +4,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cloudini_lib/cloudini.hpp>
 #include <cstring>
 #include <optional>
 #include <unordered_map>
+
+#include "prediction.hpp"
 
 namespace cloudini_bundle {
 namespace {
@@ -132,63 +135,326 @@ void predict(uint8_t* record, size_t step, const Cloud& base, uint32_t ref) {
   }
 }
 
+// Version 2 keeps the ROS message definition unchanged. The first five
+// bytes select a prior independent entry and a reference/residual layout.
+constexpr uint8_t bitmap = 1, residuals = 2, affine = 4;
+constexpr size_t prefix = 5;
+using Refs = std::vector<uint32_t>;
+
+struct Firing {
+  std::optional<size_t> timestamp, line, tag, intensity;
+  explicit Firing(const Cloud& c) {
+    for (auto& f : c.fields) {
+      if (f.count != 1) {
+        continue;
+      }
+      if (f.name == "timestamp" && f.datatype == 8 && uint64_t(f.offset) + 8 <= c.point_step) {
+        timestamp = f.offset;
+      }
+      if (f.name == "intensity" && f.datatype == 7 && uint64_t(f.offset) + 4 <= c.point_step) {
+        intensity = f.offset;
+      }
+      if (f.datatype == 2 && f.offset < c.point_step) {
+        if (f.name == "line") {
+          line = f.offset;
+        }
+        if (f.name == "tag") {
+          tag = f.offset;
+        }
+      }
+    }
+  }
+  Key key(const uint8_t* p) const {
+    Key k(reinterpret_cast<const char*>(p + *timestamp), 8);
+    if (line) {
+      k += char(p[*line]);
+    }
+    if (tag) {
+      k += char(p[*tag]);
+    }
+    return k;
+  }
+};
+
+// A prediction is an XOR operation and is its own inverse.
+void apply(Bytes& data, const Cloud& c, const Cloud& base, const Refs& refs, const std::optional<Transform>& matrix) {
+  Geometry src(base), dst(c);
+  for (size_t i = 0; i < refs.size(); ++i) {
+    uint32_t ref = refs[i];
+    if (!ref) {
+      continue;
+    }
+    auto* point = data.data() + i * c.point_step;
+    predict(point, c.point_step, base, ref);
+    if (matrix) {
+      correct(
+          point, base.data.data() + size_t(ref - 1) * base.point_step, std::min(c.point_step, base.point_step), *matrix,
+          src.offsets, dst.offsets);
+    }
+  }
+}
+
+Bytes references(const Refs& refs, size_t total, bool ordered) {
+  if (ordered) {
+    Bytes bits((total + 7) / 8);
+    for (auto ref : refs) {
+      bits[(ref - 1) / 8] |= 1u << ((ref - 1) % 8);
+    }
+    return bits;
+  }
+  Bytes planes(4 * refs.size());
+  uint32_t previous = 0;
+  for (size_t i = 0; i < refs.size(); ++i) {
+    uint32_t diff = refs[i] - previous;
+    previous = refs[i];
+    for (size_t b = 0; b < 4; ++b) {
+      planes[b * refs.size() + i] = uint8_t(diff >> (8 * b));
+    }
+  }
+  return planes;
+}
+
+void candidate(
+    Entry& entry, const Cloud& c, const Cloud& base, uint32_t index, const Refs& refs,
+    const std::optional<Transform>& matrix) {
+  bool ordered = refs.front() && std::adjacent_find(refs.begin(), refs.end(), std::greater_equal<>()) == refs.end();
+  auto block = references(refs, base.data.size() / base.point_step, ordered);
+  uint8_t flags = ordered ? bitmap : 0;
+  Bytes diff = c.data;
+  apply(diff, c, base, refs, matrix);
+  if (std::any_of(diff.begin(), diff.end(), [](uint8_t b) { return b != 0; })) {
+    flags |= residuals;
+    // Group bytes by field position. Unchanged fields become long runs of zeros.
+    size_t offset = block.size();
+    block.resize(offset + diff.size());
+    for (size_t b = 0; b < c.point_step; ++b) {
+      for (size_t i = 0; i < refs.size(); ++i) {
+        block[offset + b * refs.size() + i] = diff[i * c.point_step + b];
+      }
+    }
+  }
+  if (matrix) {
+    flags |= affine;
+  }
+  auto compressed = compress(block);
+  size_t header = prefix + (matrix ? sizeof(Transform) : 0);
+  if (header + compressed.size() >= entry.payload.size()) {
+    return;
+  }
+  entry.mode = Entry::DELTA;
+  entry.payload.resize(header + compressed.size());
+  for (size_t i = 0; i < 4; ++i) {
+    entry.payload[i] = uint8_t(index >> (8 * i));
+  }
+  entry.payload[4] = flags;
+  if (matrix) {
+    std::memcpy(entry.payload.data() + prefix, matrix->data(), sizeof(Transform));
+  }
+  std::copy(compressed.begin(), compressed.end(), entry.payload.begin() + header);
+}
+
 struct Index {
   const Cloud& base;
+  uint32_t index;
   Geometry geometry;
-  std::unordered_map<Key, uint32_t> refs;
-  explicit Index(const Cloud& c) : base(c), geometry(c) {}
+  Firing firing;
+  std::unordered_map<Key, uint32_t> xyz, times;
+  std::unordered_map<Key, Refs> duplicates;
+
+  uint32_t byTime(const Firing& other, const uint8_t* p, size_t next, size_t total) {
+    if (times.empty()) {
+      times.reserve(total);
+      for (size_t i = 0; i < total; ++i) {
+        auto key = firing.key(&base.data[i * base.point_step]);
+        auto [it, fresh] = times.emplace(key, i + 1);
+        if (!fresh) {
+          auto& ids = duplicates[key];
+          if (ids.empty()) {
+            ids.push_back(it->second);
+          }
+          ids.push_back(i + 1);
+        }
+      }
+    }
+    auto key = other.key(p);
+    auto first = times.find(key);
+    if (first == times.end()) {
+      return 0;
+    }
+    auto it = duplicates.find(key);
+    if (it == duplicates.end()) {
+      return first->second;
+    }
+    // Firing times stored as epoch doubles can collide. Prefer unchanged
+    // intensity and forward order, bounding work for degenerate timestamps.
+    auto& ids = it->second;
+    auto start = std::upper_bound(ids.begin(), ids.end(), next);
+    if (start == ids.end()) {
+      start = ids.begin();
+    }
+    if (firing.intensity && other.intensity) {
+      for (auto pos = start; pos != ids.end() && pos - start < 16; ++pos) {
+        auto* original = base.data.data() + size_t(*pos - 1) * base.point_step;
+        if (std::memcmp(original + *firing.intensity, p + *other.intensity, 4) == 0) {
+          return *pos;
+        }
+      }
+    }
+    return *start;
+  }
+
+  Index(const Cloud& c, uint32_t i) : base(c), index(i), geometry(c), firing(c) {}
   void tryDelta(Entry& entry, const Cloud& c) {
     Geometry g(c);
-    if (!geometry.valid || !g.valid || c.point_step < 4 || base.point_step < 4 ||
-        c.header.frame_id != base.header.frame_id || c.is_bigendian != base.is_bigendian) {
+    if (!geometry.valid || !g.valid || c.is_bigendian != base.is_bigendian || c.header.stamp != base.header.stamp ||
+        c.point_step > 256 || base.point_step > 256) {
       return;
     }
-    if (refs.empty()) {
-      refs.reserve(base.data.size() / base.point_step);
-      for (size_t i = 0; i < base.data.size(); i += base.point_step) {
-        refs.emplace(geometry.key(&base.data[i]), i / base.point_step + 1);
+    Firing other(c);
+    const bool same = c.header.frame_id == base.header.frame_id;
+    const bool timed = firing.timestamp && other.timestamp && firing.line.has_value() == other.line.has_value() &&
+                       firing.tag.has_value() == other.tag.has_value();
+    if (!same && !timed) {
+      return;
+    }
+    size_t total = base.data.size() / base.point_step;
+    auto fill = [&](auto& table, const auto& fields) {
+      if (!table.empty()) {
+        return;
+      }
+      table.reserve(total);
+      for (size_t j = 0; j < total; ++j) {
+        table.emplace(fields.key(&base.data[j * base.point_step]), j + 1);
+      }
+    };
+    Refs refs(c.data.size() / c.point_step);
+    size_t next = 0;
+    bool used_time = false, matched = false;
+    for (size_t i = 0; i < refs.size(); ++i) {
+      auto* p = &c.data[i * c.point_step];
+      // Prefer the next matching record when duplicate returns are consecutive.
+      if (same) {
+        auto key = g.key(p);
+        if (next < total && geometry.key(&base.data[next * base.point_step]) == key) {
+          refs[i] = next + 1;
+        } else {
+          fill(xyz, geometry);
+          if (auto it = xyz.find(key); it != xyz.end()) {
+            refs[i] = it->second;
+          }
+        }
+      }
+      if (!refs[i] && timed) {
+        refs[i] = byTime(other, p, next, total);
+        if (refs[i]) {
+          used_time = true;
+        }
+      }
+      if (refs[i]) {
+        matched = true;
+        next = refs[i];
       }
     }
-    const size_t count = c.data.size() / c.point_step;
-    Bytes delta(count * 4 + c.data.size());
-    auto* residual = delta.data() + 4 * count;
-    std::memcpy(residual, c.data.data(), c.data.size());
-    // Store successive reference differences modulo 2^32 in four byte planes.
-    uint32_t previous = 0;
-    for (size_t i = 0; i < count; ++i) {
-      auto* point = residual + i * c.point_step;
-      auto found = refs.find(g.key(point));
-      uint32_t ref = found == refs.end() ? 0 : found->second;
-      uint32_t diff = ref - previous;
-      previous = ref;
-      for (size_t b = 0; b < 4; ++b) {
-        delta[b * count + i] = uint8_t(diff >> (8 * b));
-      }
-      predict(point, c.point_step, base, ref);
+    if (!matched) {
+      return;
     }
-    auto encoded = compress(delta);
-    if (encoded.size() < entry.payload.size()) {
-      entry.mode = Entry::DELTA;
-      entry.payload = std::move(encoded);
+    candidate(entry, c, base, index, refs, {});
+    if (used_time && !base.is_bigendian && std::endian::native == std::endian::little) {
+      auto matrix = fit(base, c, refs, geometry.offsets, g.offsets);
+      if (matrix) {
+        candidate(entry, c, base, index, refs, matrix);
+      }
     }
   }
 };
+
+void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std::vector<Cloud>& result) {
+  if (e.payload.size() < prefix) {
+    throw std::runtime_error("Short delta");
+  }
+  uint32_t index = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    index |= uint32_t(e.payload[i]) << (8 * i);
+  }
+  auto flags = e.payload[4];
+  if (index >= result.size() || bundle.entries[index].mode == Entry::DELTA || flags > 7) {
+    throw std::runtime_error("Invalid base or flags");
+  }
+  auto& base = result[index];
+  if (!Geometry(base).valid || !Geometry(c).valid || base.header.stamp != c.header.stamp || c.point_step > 256 ||
+      base.point_step > 256 || c.is_bigendian != base.is_bigendian) {
+    throw std::runtime_error("Invalid shared layout");
+  }
+  size_t header = prefix;
+  std::optional<Transform> matrix;
+  if (flags & affine) {
+    header += sizeof(Transform);
+    if (e.payload.size() < header || c.is_bigendian || std::endian::native != std::endian::little) {
+      throw std::runtime_error("Invalid transform");
+    }
+    matrix.emplace();
+    std::memcpy(matrix->data(), e.payload.data() + prefix, sizeof(Transform));
+  }
+  size_t n = sizeOf(c), count = n / c.point_step, total = base.data.size() / base.point_step;
+  size_t offset = (flags & bitmap) ? (total + 7) / 8 : 4 * count;
+  auto block = expand(Bytes(e.payload.begin() + header, e.payload.end()), offset + ((flags & residuals) ? n : 0));
+  Refs refs(count);
+  if (flags & bitmap) {
+    size_t pos = 0;
+    for (size_t i = 0; i < offset * 8; ++i) {
+      if (block[i / 8] & (1u << (i % 8))) {
+        if (pos >= count || i >= total) {
+          throw std::runtime_error("Invalid membership bitmap");
+        }
+        refs[pos++] = i + 1;
+      }
+    }
+    if (pos != count) {
+      throw std::runtime_error("Incomplete membership bitmap");
+    }
+  } else {
+    uint32_t ref = 0;
+    for (size_t i = 0; i < count; ++i) {
+      for (size_t b = 0; b < 4; ++b) {
+        ref += uint32_t(block[b * count + i]) << (8 * b);
+      }
+      refs[i] = ref;
+    }
+  }
+  c.data.resize(n);
+  if (flags & residuals) {
+    for (size_t b = 0; b < c.point_step; ++b) {
+      for (size_t i = 0; i < count; ++i) {
+        c.data[i * c.point_step + b] = block[offset + b * count + i];
+      }
+    }
+  }
+  apply(c.data, c, base, refs, matrix);
+}
 }  // namespace
 
-msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds) {
+msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases) {
   if (topics.size() != clouds.size()) {
     throw std::runtime_error("Topic count mismatch");
   }
   msg::Bundle bundle;
-  bundle.version = 1;
+  bundle.version = 2;
+  if (bases.empty() || bases.front() != 0 || bases.back() >= clouds.size() ||
+      std::adjacent_find(bases.begin(), bases.end(), std::greater_equal<>()) != bases.end()) {
+    throw std::runtime_error("Invalid base order");
+  }
   std::optional<Index> index;
   for (size_t i = 0; i < clouds.size(); ++i) {
+    bool is_base = std::binary_search(bases.begin(), bases.end(), i);
+    if (is_base) {
+      index.reset();
+    }
     if (!clouds[i]) {
       continue;
     }
     auto entry = independent(topics[i], *clouds[i]);
-    if (i == 0) {
-      index.emplace(*clouds[i]);
+    if (is_base) {
+      index.emplace(*clouds[i], bundle.entries.size());
     } else if (index) {
       index->tryDelta(entry, *clouds[i]);
     }
@@ -198,7 +464,7 @@ msg::Bundle pack(const std::vector<std::string>& topics, const Clouds& clouds) {
 }
 
 std::vector<Cloud> unpack(const msg::Bundle& bundle) {
-  if (bundle.version != 1 || bundle.entries.empty()) {
+  if ((bundle.version != 1 && bundle.version != 2) || bundle.entries.empty()) {
     throw std::runtime_error("Invalid bundle");
   }
   std::vector<Cloud> result;
@@ -218,6 +484,8 @@ std::vector<Cloud> unpack(const msg::Bundle& bundle) {
       decoder.decode(*info, {e.payload.data(), e.payload.size()}, Cloudini::BufferView(c.data.data(), n));
     } else if (e.mode == Entry::ZSTD) {
       c.data = expand(e.payload, n);
+    } else if (e.mode == Entry::DELTA && bundle.version == 2) {
+      restoreDelta(c, e, bundle, result);
     } else if (e.mode == Entry::DELTA && !result.empty()) {
       auto& base = result.front();
       if (!Geometry(c).valid || !Geometry(base).valid || c.point_step < 4 || base.point_step < 4) {
