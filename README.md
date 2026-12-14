@@ -1,3 +1,5 @@
+**ROS 2 multi-topic compression** — [Share one LiDAR scan across derived PointCloud2 topics](cloudini_bundle/README.md) and restore each topic losslessly.
+
 | | |
 |---|---|
 | **Packages** | [![Release](https://img.shields.io/github/v/release/facontidavide/cloudini)](https://github.com/facontidavide/cloudini/releases/latest) [![Conan Center](https://img.shields.io/conan/v/cloudini)](https://conan.io/center/recipes/cloudini) [![License](https://img.shields.io/github/license/facontidavide/cloudini)](LICENSE) |

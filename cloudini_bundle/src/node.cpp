@@ -1,0 +1,122 @@
+#include <map>
+#include <rclcpp/rclcpp.hpp>
+#include <set>
+
+#include "codec.hpp"
+
+namespace cloudini_bundle {
+using Bundle = msg::Bundle;
+using Clock = std::chrono::steady_clock;
+class BundleNode : public rclcpp::Node {
+  struct Group {
+    Clock::time_point start;
+    Clouds clouds;
+  };
+  std::map<int64_t, Group> pending_;
+  std::vector<std::string> topics_;
+  std::vector<rclcpp::Subscription<Cloud>::SharedPtr> inputs_;
+  std::vector<rclcpp::Publisher<Cloud>::SharedPtr> outputs_;
+  rclcpp::Publisher<Bundle>::SharedPtr publisher_;
+  rclcpp::Subscription<Bundle>::SharedPtr subscriber_;
+  rclcpp::TimerBase::SharedPtr timer_;
+  std::chrono::milliseconds timeout_{100};
+  size_t capacity_ = 16;
+
+  void flush(int64_t key) {
+    auto group = pending_.extract(key);
+    try {
+      publisher_->publish(pack(topics_, group.mapped().clouds));
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
+    }
+  }
+  void receive(size_t i, Cloud::ConstSharedPtr cloud) {
+    auto key = int64_t(cloud->header.stamp.sec) * 1000000000 + cloud->header.stamp.nanosec;
+    if (pending_.count(key) && pending_.at(key).clouds[i]) {
+      flush(key);
+    }
+    if (!pending_.count(key) && pending_.size() >= capacity_) {
+      auto oldest = std::min_element(
+          pending_.begin(), pending_.end(), [](auto& a, auto& b) { return a.second.start < b.second.start; });
+      flush(oldest->first);
+    }
+    auto& group = pending_.try_emplace(key, Group{Clock::now(), Clouds(topics_.size())}).first->second;
+    group.clouds[i] = std::move(cloud);
+    if (std::all_of(group.clouds.begin(), group.clouds.end(), [](auto& p) { return bool(p); })) {
+      flush(key);
+    }
+  }
+  void restore(const Bundle& bundle) {
+    try {
+      std::set<size_t> used;
+      std::vector<size_t> destinations;
+      for (auto& e : bundle.entries) {
+        auto it = std::find(topics_.begin(), topics_.end(), e.topic);
+        size_t i = it - topics_.begin();
+        if (it == topics_.end() || !used.insert(i).second || (e.mode == msg::Entry::DELTA && destinations.at(0) != 0)) {
+          throw std::runtime_error("Unexpected bundle topic");
+        }
+        destinations.push_back(i);
+      }
+      auto clouds = unpack(bundle);
+      for (size_t i = 0; i < clouds.size(); ++i) {
+        outputs_[destinations[i]]->publish(clouds[i]);
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(get_logger(), "Decoding failed: %s", e.what());
+    }
+  }
+
+ public:
+  BundleNode() : Node("cloudini_bundle") {
+    topics_ = declare_parameter<std::vector<std::string>>("topics", std::vector<std::string>{});
+    if (topics_.size() < 2 || std::set<std::string>(topics_.begin(), topics_.end()).size() != topics_.size()) {
+      throw std::runtime_error("Set topics to distinct absolute names, base first");
+    }
+    for (auto& topic : topics_) {
+      if (topic.empty() || topic.front() != '/') {
+        throw std::runtime_error("Use absolute topics");
+      }
+    }
+    auto stream = declare_parameter<std::string>("bundle_topic", "/cloudini/bundle");
+    auto mode = declare_parameter<std::string>("mode", "encode");
+    if (mode == "encode") {
+      auto ms = declare_parameter<int>("timeout_ms", 100);
+      auto capacity = declare_parameter<int>("max_pending", 16);
+      if (ms < 1 || capacity < 1) {
+        throw std::runtime_error("Invalid queue limits");
+      }
+      timeout_ = std::chrono::milliseconds(ms);
+      capacity_ = capacity;
+      publisher_ = create_publisher<Bundle>(stream, 5);
+      for (size_t i = 0; i < topics_.size(); ++i) {
+        inputs_.push_back(
+            create_subscription<Cloud>(
+                topics_[i], rclcpp::SensorDataQoS(), [this, i](Cloud::ConstSharedPtr c) { receive(i, c); }));
+      }
+      timer_ = create_wall_timer(std::chrono::milliseconds(std::min<int64_t>(ms, 10)), [this] {
+        auto now = Clock::now();
+        for (auto it = pending_.begin(); it != pending_.end();) {
+          auto current = it++;
+          if (now - current->second.start >= timeout_) {
+            flush(current->first);
+          }
+        }
+      });
+    } else if (mode == "decode") {
+      auto prefix = declare_parameter<std::string>("prefix", "/restored");
+      for (auto& topic : topics_) {
+        outputs_.push_back(create_publisher<Cloud>(prefix + topic, 5));
+      }
+      subscriber_ = create_subscription<Bundle>(stream, 5, [this](Bundle::ConstSharedPtr b) { restore(*b); });
+    } else {
+      throw std::runtime_error("Expected encode or decode");
+    }
+  }
+};
+}  // namespace cloudini_bundle
+int main(int argc, char** argv) {
+  rclcpp::init(argc, argv);
+  rclcpp::spin(std::make_shared<cloudini_bundle::BundleNode>());
+  rclcpp::shutdown();
+}
