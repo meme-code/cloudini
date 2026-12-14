@@ -1,39 +1,4 @@
-#include <chrono>
-#include <cmath>
-#include <cstring>
-#include <fstream>
-#include <iostream>
-#include <numeric>
-#include <random>
-#include <rclcpp/serialization.hpp>
-#include <rclcpp/serialized_message.hpp>
-
-#include "codec.hpp"
-using namespace cloudini_bundle;
-void check(bool ok) {
-  if (!ok) {
-    throw std::runtime_error("roundtrip check failed");
-  }
-}
-auto readCloud(const char* path) {
-  std::ifstream f(path, std::ios::binary | std::ios::ate);
-  check(bool(f));
-  size_t n = f.tellg();
-  rclcpp::SerializedMessage msg(n);
-  auto& raw = msg.get_rcl_serialized_message();
-  f.seekg(0);
-  f.read(reinterpret_cast<char*>(raw.buffer), n);
-  raw.buffer_length = n;
-  auto c = std::make_shared<Cloud>();
-  rclcpp::Serialization<Cloud>().deserialize_message(&msg, c.get());
-  return c;
-}
-const std::vector<std::string> topics = {"/base", "/subset"};
-size_t wire(const msg::Bundle& b) {
-  rclcpp::SerializedMessage out;
-  rclcpp::Serialization<msg::Bundle>().serialize_message(&b, &out);
-  return out.size();
-}
+#include "fixtures.hpp"
 int main(int argc, char** argv) {
   double resolution = 0, max_error = 0;
   if (argc > 3 && std::string(argv[1]) == "--resolution") {

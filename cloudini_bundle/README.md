@@ -31,6 +31,75 @@ ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_decoder \
 This publishes e.g. `/restored/lidar/points`. Use the same absolute topic list
 on both sides. Keep restored names separate from the encoder inputs.
 
+## Native fixed-point outputs
+
+Build both packages from this checkout. Set `output_mode` on the decoder.
+Use a distinct output prefix for each message type.
+
+| Mode | ROS message | XYZ representation | XYZ bytes |
+| --- | --- | --- | ---: |
+| `pointcloud2` (default) | sensor_msgs/msg/PointCloud2 | Original metric layout | 12 for FLOAT32 |
+| `fixed32` | cloudini_bundle/msg/FixedCloud | Three sign-extended INT32 cells | 12 |
+| `packed24` | cloudini_bundle/msg/FixedCloud | Three UINT8[3] fields in little-endian two's complement | 9 |
+
+```bash
+# Terminal A. Use a 1 mm grid and a local origin in each cloud's own frame.
+ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_encoder \
+  -p topics:="[/livox/lidar, /lidar/points_filtered]" \
+  -p resolution:=0.001 -p origin:="[0.0, 0.0, 0.0]" -p residual_mode:=signed
+
+# Terminal B. Inherit the grid in the recording.
+ros2 run cloudini_bundle bundle_node --ros-args -r __node:=scan_decoder \
+  -p topics:="[/livox/lidar, /lidar/points_filtered]" \
+  -p mode:=decode -p output_mode:=fixed32 -p prefix:=/cells
+```
+
+For the other fixed format, change the last two settings to
+`-p output_mode:=packed24 -p prefix:=/packed`. Consumers read
+`FixedCloud.cloud.header`, `.fields`, `.point_step`, `.row_step` and `.data`.
+All attributes after XYZ retain their bytes, including per-point time and
+padding. Packed records move every subsequent field three bytes earlier.
+Keep the original byte order and use unaligned loads or memcpy. The metadata
+describes cells, so a generic metric point viewer should use the default output.
+
+For axis a, recover metres as `origin[a] + resolution * cell[a]`.
+The signed range is −8,388,608 through 8,388,607. For packed bytes:
+
+```cpp
+int32_t cell = int32_t(p[0]) | (int32_t(p[1]) << 8) | (int32_t(p[2]) << 16);
+if (cell >= 0x800000) cell -= 0x1000000;
+```
+
+By default fixed output inherits the encoded spacing and origin. With
+lossless input it uses the first available spacing in the bundle, otherwise
+0.001 m, and the recorded origin or zero. Decoder parameters `resolution`
+(positive metres) and `origin` (three doubles) override these for fixed output.
+A changed grid requantizes once and may introduce further rounding. An origin
+is a numeric offset in the original frame, never a TF transformation.
+Fixed output requires little-endian leading scalar FLOAT32 XYZ (offsets
+0, 4, 8). Nonfinite coordinates, out-of-range cells and incompatible layouts
+reject the bundle before publication. Use metric output to retain nonfinite
+points exactly. A schema-free empty cloud remains empty.
+
+### Choosing the residual codec
+
+* `residual_mode:=xor` keeps the existing zero-origin v3 grid format. Lossless
+  encoding still uses v2. The decoder accepts v1 through v4.
+* With positive resolution, `residual_mode:=signed` or a nonzero encoder
+  origin enables v4. Upgrade all readers first. V4 appends three little-endian
+  binary64 origin values before the v3 spacing trailer. A zero spacing marks
+  a lossless fallback. Native V6 streams decode straight to INT32 cells.
+  For opaque Zstd grid entries these slots contain little-endian INT32 cells.
+  Derived XYZ use zigzag-coded signed differences from the referenced cells
+  or rounded affine predictions. Other bytes keep XOR coding. Unmatched
+  points predict zero. Each entry can still choose independent compression.
+* The native path resolves all references in cell units. Fixed32 reuses
+  that storage. Packed24 compacts in place after the last reference, reducing
+  transmitted record size while retaining the original allocation capacity.
+  Affine prediction still evaluates double coefficients. V3 XOR depends on
+  the float bit patterns of grid cells and converts them at final output.
+  Lossless floating-point inputs require initial quantization for fixed output.
+
 ## Optional lossy XYZ compression
 
 Set the encoder's `resolution` to the grid spacing in metres. The default
@@ -53,7 +122,7 @@ encoding. Older decoders reject version 3.
 The encoder requires packed little-endian rows with scalar FLOAT32 x, y, z
 as the first three fields at offsets 0, 4 and 8. It falls back to lossless
 for an entire entry if this layout is unavailable, any XYZ is nonfinite,
-a grid index exceeds ±8,388,607, or reconstruction would overflow FLOAT32.
+a grid index is outside the signed range (v3 also excludes −8,388,608), or reconstruction would overflow FLOAT32.
 A fallback entry and a quantized entry do not share point references.
 
 Version 3 appends an eight-byte little-endian binary64 spacing to each
@@ -125,7 +194,7 @@ increase the total size.
   and explicit fused multiply-adds. This mode requires little-endian
   IEEE-754 floats and doubles with default round-to-nearest. No TF or IMU
   is needed for decoding. The fit has no calibration meaning.
-* The ROS fields are unchanged. The decoder reads versions 1, 2 and 3.
+* The ROS fields are unchanged. The decoder reads versions 1 through 4.
   Upgrade readers before deploying v2 writers. Each message is self-contained.
   Exact scan stamps remain required. Livox CustomMsg is unsupported.
 
@@ -166,3 +235,26 @@ sharing enabled and disabled.
 build/cloudini_bundle/roundtrip --resolution 0.001 --six /tmp/six/*.cdr
 build/cloudini_bundle/roundtrip --resolution 0.01 --obb /tmp/labels/*.cdr
 ```
+
+### Benchmark all output and residual modes
+
+Run with BUILD_TESTING enabled. Use complete synchronized groups extracted
+above. Each command tests both encoders and all three decoder outputs.
+
+```bash
+for step in 0.001 0.01; do
+  build/cloudini_bundle/grid_benchmark --six "$step" /tmp/six/*.cdr
+  build/cloudini_bundle/grid_benchmark --obb "$step" /tmp/labels/*.cdr
+done
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test/smoke.py --fixed32
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test/smoke.py --packed24
+```
+
+One warm-up and five timed passes use preloaded messages. CPU times are
+thread milliseconds per group, excluding CDR I/O, ROS transport and verification.
+The ratio divides summed input CDR bytes by serialized bundle bytes. The
+benchmark checks every coordinate, header, field, record order and attribute
+against the input. Error metrics are per axis in millimetres. GBps divides
+decoded record bytes by decode wall time. copy_GBps measures a separate
+streaming memcpy of those records, counting one read and one write, median
+of nine runs. Neither number measures physical DRAM traffic.

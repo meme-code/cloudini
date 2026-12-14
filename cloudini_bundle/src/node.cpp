@@ -23,13 +23,17 @@ class BundleNode : public rclcpp::Node {
   rclcpp::Subscription<Bundle>::SharedPtr subscriber_;
   rclcpp::TimerBase::SharedPtr timer_;
   std::chrono::milliseconds timeout_{100};
+  Options options_;
+  bool arithmetic_ = false;
+  std::vector<rclcpp::Publisher<msg::FixedCloud>::SharedPtr> fixed_;
   double resolution_ = 0;
   size_t capacity_ = 16;
 
   void flush(int64_t key) {
     auto group = pending_.extract(key);
     try {
-      publisher_->publish(pack(topics_, group.mapped().clouds, bases_, resolution_));
+      publisher_->publish(
+          pack(topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -65,9 +69,19 @@ class BundleNode : public rclcpp::Node {
         }
         destinations.push_back(i);
       }
-      auto clouds = unpack(bundle);
+      auto result = decode(bundle, options_);
+      auto& clouds = result.clouds;
       for (size_t i = 0; i < clouds.size(); ++i) {
-        outputs_[destinations[i]]->publish(clouds[i]);
+        if (options_.mode == Output::PointCloud2) {
+          outputs_[destinations[i]]->publish(clouds[i]);
+        } else {
+          msg::FixedCloud out;
+          out.format = options_.mode == Output::Fixed32 ? msg::FixedCloud::FIXED32 : msg::FixedCloud::PACKED24;
+          out.origin = result.grids[i].origin;
+          out.resolution = result.grids[i].resolution;
+          out.cloud = std::move(clouds[i]);
+          fixed_[destinations[i]]->publish(out);
+        }
       }
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Decoding failed: %s", e.what());
@@ -87,7 +101,19 @@ class BundleNode : public rclcpp::Node {
     }
     auto stream = declare_parameter<std::string>("bundle_topic", "/cloudini/bundle");
     auto mode = declare_parameter<std::string>("mode", "encode");
+    auto origin = declare_parameter<std::vector<double>>("origin", std::vector<double>{});
+    if (!origin.empty()) {
+      if (origin.size() != 3 || !std::all_of(origin.begin(), origin.end(), [](double x) { return std::isfinite(x); })) {
+        throw std::runtime_error("origin must be three finite coordinates");
+      }
+      options_.origin = Origin{origin[0], origin[1], origin[2]};
+    }
     if (mode == "encode") {
+      auto residual = declare_parameter<std::string>("residual_mode", "xor");
+      if (residual != "xor" && residual != "signed") {
+        throw std::runtime_error("Expected xor or signed");
+      }
+      arithmetic_ = residual == "signed";
       auto indices = [&](const std::string& name) {
         auto names = declare_parameter<std::vector<std::string>>(name, std::vector<std::string>{});
         std::set<size_t> indices;
@@ -134,9 +160,25 @@ class BundleNode : public rclcpp::Node {
         }
       });
     } else if (mode == "decode") {
+      auto format = declare_parameter<std::string>("output_mode", "pointcloud2");
+      if (format == "packed24") {
+        options_.mode = Output::Packed24;
+      } else if (format == "fixed32") {
+        options_.mode = Output::Fixed32;
+      } else if (format != "pointcloud2") {
+        throw std::runtime_error("Expected pointcloud2, fixed32 or packed24");
+      }
+      options_.resolution = declare_parameter<double>("resolution", 0.);
+      if (!std::isfinite(options_.resolution) || options_.resolution < 0) {
+        throw std::runtime_error("Invalid resolution");
+      }
       auto prefix = declare_parameter<std::string>("prefix", "/restored");
       for (auto& topic : topics_) {
-        outputs_.push_back(create_publisher<Cloud>(prefix + topic, 5));
+        if (options_.mode == Output::PointCloud2) {
+          outputs_.push_back(create_publisher<Cloud>(prefix + topic, 5));
+        } else {
+          fixed_.push_back(create_publisher<msg::FixedCloud>(prefix + topic, 5));
+        }
       }
       subscriber_ = create_subscription<Bundle>(stream, 5, [this](Bundle::ConstSharedPtr b) { restore(*b); });
     } else {

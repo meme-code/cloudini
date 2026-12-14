@@ -278,6 +278,10 @@ class PointcloudDecoder {
  public:
   PointcloudDecoder() {}
 
+  // Decode V6 unit-step XYZ streams directly into signed int32 slots.
+  // All remaining fields retain their ordinary decoding. Reject non-grid geometry.
+  void decodeGrid(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output);
+
   /**
    * @brief Decode the compressed point cloud data into its original format.
    *
@@ -294,12 +298,13 @@ class PointcloudDecoder {
   }
 
  private:
-  void decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output);
+  void decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output, bool cells = false);
 
   void updateDecoders(const EncodingInfo& info);
 
   void decodeChunk(
-      const EncodingInfo& info, ConstBufferView compressed_data, BufferView& output, size_t expected_points);
+      const EncodingInfo& info, ConstBufferView compressed_data, BufferView& output, size_t expected_points,
+      bool cells = false);
 
   std::vector<std::unique_ptr<FieldDecoder>> decoders_;
   std::vector<uint8_t> decompressed_buffer_;  // stage 2 output of very large chunks only

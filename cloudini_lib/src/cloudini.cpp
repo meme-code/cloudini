@@ -964,7 +964,22 @@ void PointcloudDecoder::decode(const EncodingInfo& info, ConstBufferView compres
   decodeImpl(in_bounds_info, compressed_data, output);
 }
 
-void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView compressed_data, BufferView output) {
+void PointcloudDecoder::decodeGrid(const EncodingInfo& info, ConstBufferView data, BufferView output) {
+  if (!detail::UsesV6Codec(info) || info.point_step < 12) {
+    throw std::runtime_error("Expected V6 grid geometry");
+  }
+  for (size_t i = 0; i < info.fields.size(); ++i) {
+    const auto& f = info.fields[i];
+    if (uint64_t(f.offset) + SizeOf(f.type) > info.point_step ||
+        (i < 3 && (f.offset != 4 * i || f.resolution != 1.f)) || (i >= 3 && f.offset < 12)) {
+      throw std::runtime_error("Invalid grid field");
+    }
+  }
+  decodeImpl(info, data, output, true);
+}
+
+void PointcloudDecoder::decodeImpl(
+    const EncodingInfo& info, ConstBufferView compressed_data, BufferView output, bool cells) {
   // read the header
   updateDecoders(info);
 
@@ -987,7 +1002,7 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
       }
       ConstBufferView chunk_view(compressed_data.data(), chunk_size);
       const size_t points_in_chunk = std::min(points_remaining, detail::kPointsPerChunk);
-      decodeChunk(info, chunk_view, output, points_in_chunk);
+      decodeChunk(info, chunk_view, output, points_in_chunk, cells);
       compressed_data.trim_front(chunk_size);
       points_remaining -= points_in_chunk;
     }
@@ -1000,7 +1015,8 @@ void PointcloudDecoder::decodeImpl(const EncodingInfo& info, ConstBufferView com
 }
 
 void PointcloudDecoder::decodeChunk(
-    const EncodingInfo& info, ConstBufferView chunk_data, BufferView& output_buffer, size_t expected_points) {
+    const EncodingInfo& info, ConstBufferView chunk_data, BufferView& output_buffer, size_t expected_points,
+    bool cells) {
   const size_t points_in_chunk =
       expected_points != 0 ? expected_points : static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
   const size_t max_decompressed_size =
@@ -1012,7 +1028,7 @@ void PointcloudDecoder::decodeChunk(
       detail::DecompressChunk(info.compression_opt, chunk_data, decompressed_buffer_, max_decompressed_size);
 
   if (detail::UsesV6Codec(info)) {
-    detail::DecodeV6Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
+    detail::DecodeV6Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points, cells);
   } else if (detail::UsesV5Codec(info)) {
     detail::DecodeV5Stage1Chunk(info, decoders_, encoded_view, output_buffer, expected_points);
   } else {

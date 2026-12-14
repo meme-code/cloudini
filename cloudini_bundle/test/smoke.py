@@ -9,7 +9,7 @@ from contextlib import ExitStack
 import rclpy
 from ament_index_python.packages import get_package_prefix
 from sensor_msgs.msg import PointCloud2, PointField
-from cloudini_bundle.msg import Bundle, Entry
+from cloudini_bundle.msg import Bundle, Entry, FixedCloud
 
 
 def wait_for(node, condition):
@@ -26,7 +26,8 @@ def stop(process):
 
 
 def run(stack):
-    lossy = "--lossy" in sys.argv
+    fixed = next((m for m in ("fixed32", "packed24") if "--"+m in sys.argv), None)
+    lossy = fixed or "--lossy" in sys.argv
     rclpy.init(args=[])
     stack.callback(rclpy.shutdown)
     node = rclpy.create_node("bundle_test")
@@ -34,20 +35,24 @@ def run(stack):
     topics = ["/base", "/filtered", "/labels", "/body", "/ground", "/optional"]
     binary = get_package_prefix("cloudini_bundle") + "/lib/cloudini_bundle/bundle_node"
     for mode in ["encode", "decode"]:
+        extra = []
+        if fixed:
+            extra = (["-p", "origin:=[1.0, -2.0, 3.0]", "-p", "residual_mode:=signed"]
+                     if mode == "encode" else ["-p", "output_mode:=" + fixed])
         process = subprocess.Popen([
             binary, "--ros-args", "-r", "__node:=test_" + mode,
             "-p", "mode:=" + mode, "-p", "topics:=" + str(topics),
             "-p", "timeout_ms:=1500",
             "-p", "resolution:=" + ("0.01" if lossy else "0.0"),
             "-p", "base_topics:=[/body]", "-p", "optional_topics:=[/optional]",
-        ])
+        ] + extra)
         stack.callback(stop, process)
     pubs = [node.create_publisher(PointCloud2, t, 5) for t in topics]
     received = [[] for _ in topics]
     bundles = []
     node.create_subscription(Bundle, "/cloudini/bundle", bundles.append, 5)
     for t, dest in zip(topics, received):
-        node.create_subscription(PointCloud2, "/restored" + t, dest.append, 5)
+        node.create_subscription(FixedCloud if fixed else PointCloud2, "/restored" + t, dest.append, 5)
     wait_for(node, lambda: all(p.get_subscription_count() for p in pubs)
              and node.count_subscribers("/cloudini/bundle") >= 2
              and all(node.count_publishers("/restored" + t) for t in topics))
@@ -74,14 +79,32 @@ def run(stack):
         pubs[i].publish(scan)
     wait_for(node, lambda: bundles and all(received[:-1]))
     assert time.monotonic() - start < 1.4
-    assert all(dest == [expected] for dest in received[:-1])
+    def verify(message):
+        if not fixed:
+            assert message == expected
+            return
+        width = 3 if fixed == "packed24" else 4
+        assert message.format == (2 if width == 3 else 1)
+        assert message.resolution == 0.01 and list(message.origin) == [1., -2., 3.]
+        c = message.cloud
+        assert c.header == expected.header and c.point_step == width * 3 + 4
+        raw = bytes(c.data)
+        for i, xyz in enumerate(points):
+            start = i * c.point_step
+            for j, offset in enumerate((100, -200, 300)):
+                pos = start + j * width
+                assert int.from_bytes(raw[pos:pos+width], "little", signed=True) == xyz[j]-offset
+            assert raw[start+3*width:start+c.point_step] == struct.pack("<f", 1.23)
+    for dest in received[:-1]:
+        verify(dest[0])
     assert [e.mode for e in bundles[0].entries] == [Entry.CLOUDINI, Entry.DELTA, Entry.DELTA, Entry.CLOUDINI, Entry.DELTA]
     assert bundles[0].entries[4].payload[0] == 3
-    assert bundles[0].version == (3 if lossy else 2)
+    assert bundles[0].version == (4 if fixed else 3 if lossy else 2)
     scan.header.stamp.sec = expected.header.stamp.sec = 2
     pubs[1].publish(scan)
     wait_for(node, lambda: len(bundles) == 2 and len(received[1]) == 2)
-    assert len(bundles[1].entries) == 1 and received[1][-1] == expected
+    assert len(bundles[1].entries) == 1
+    verify(received[1][-1])
     print("Two bases, absent optional topic and missing-base timeout passed")
 
 

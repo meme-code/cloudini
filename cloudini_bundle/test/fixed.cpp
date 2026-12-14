@@ -1,0 +1,89 @@
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+#include "codec.hpp"
+
+using namespace cloudini_bundle;
+static void require(bool ok) {
+  if (!ok) {
+    throw std::runtime_error("fixed output regression");
+  }
+}
+template <class F>
+void rejects(F fn) {
+  try {
+    fn();
+  } catch (const std::runtime_error&) {
+    return;
+  }
+  throw std::runtime_error("Expected invalid grid rejection");
+}
+
+int main() {
+  auto a = std::make_shared<Cloud>();
+  a->header.frame_id = "sensor";
+  a->header.stamp.sec = 123;
+  a->header.stamp.nanosec = 456;
+  a->height = 2;
+  a->width = 512;
+  a->point_step = 20;
+  a->row_step = 20 * a->width;
+  for (auto name : {"x", "y", "z", "timestamp"}) {
+    sensor_msgs::msg::PointField f;
+    f.name = name;
+    f.offset = a->fields.size() * 4;
+    f.datatype = f.offset == 12 ? 8 : 7;
+    f.count = 1;
+    a->fields.push_back(f);
+  }
+  Origin origin = {32., -16., 64.};
+  const int32_t cells[] = {-8388608, 8388607, -1, 0, 1, 65535, 65536, -65537};
+  for (int i = 0; i < 1024; ++i) {
+    uint8_t record[20];
+    for (int j = 0; j < 3; ++j) {
+      float x = origin[j] + .25 * cells[(i + j) % 8];
+      std::memcpy(record + 4 * j, &x, 4);
+    }
+    double stamp = 1.e12 + i;
+    std::memcpy(record + 12, &stamp, 8);
+    a->data.insert(a->data.end(), record, record + 20);
+  }
+  auto wire = pack({"/a", "/b"}, {a, a}, {0}, .25, origin, true);
+  require(wire.version == 4 && wire.entries[1].mode == msg::Entry::DELTA);
+  require(unpack(wire) == std::vector<Cloud>{*a, *a});
+  for (auto mode : {Output::Fixed32, Output::Packed24}) {
+    auto decoded = decode(wire, {mode});
+    size_t size = mode == Output::Fixed32 ? 4 : 3;
+    require(decoded.grids[0].origin == origin && decoded.grids[0].resolution == .25);
+    for (auto& b : decoded.clouds) {
+      require(b.header == a->header && b.height == 2 && b.point_step == 3 * size + 8 && b.fields[3].offset == 3 * size);
+      for (size_t i = 0; i < 1024; ++i) {
+        auto* p = b.data.data() + b.point_step * i;
+        for (int j = 0; j < 3; ++j) {
+          require(!std::memcmp(p + j * size, &cells[(i + j) % 8], size));
+        }
+        require(!std::memcmp(p + 3 * size, a->data.data() + 20 * i + 12, 8));
+      }
+    }
+    auto adjusted = decode(wire, {mode, .5, Origin{}});
+    require(adjusted.grids[0].origin == Origin{} && adjusted.grids[0].resolution == .5);
+    int32_t first = -4194240;
+    require(!std::memcmp(adjusted.clouds.front().data.data(), &first, size));
+    rejects([&] { decode(wire, {mode, .01}); });
+  }
+  auto padded = std::make_shared<Cloud>(*a);
+  padded->data.insert(padded->data.begin() + a->row_step, 5, 11);
+  padded->data.insert(padded->data.end(), 5, 12);
+  padded->row_step += 5;
+  auto lossless = pack({"/p"}, {padded});
+  auto packed = decode(lossless, {Output::Packed24, .25, origin});
+  auto& p = packed.clouds[0];
+  require(p.row_step == 17 * 512 + 5 && p.data[p.row_step - 1] == 11 && p.data.back() == 12);
+  float inf = std::numeric_limits<float>::infinity();
+  std::memcpy(padded->data.data(), &inf, 4);
+  rejects([&] { decode(pack({"/bad"}, {padded}), {Output::Fixed32, .25, origin}); });
+  wire.entries.front().payload.resize(31);
+  rejects([&] { decode(wire, {Output::Fixed32}); });
+}

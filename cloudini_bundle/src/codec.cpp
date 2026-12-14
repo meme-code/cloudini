@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <unordered_map>
 
 #include "prediction.hpp"
@@ -36,7 +37,7 @@ Bytes compress(const Bytes& src) {
   dst.resize(n);
   return dst;
 }
-Bytes expand(const Bytes& src, size_t size) {
+Bytes expand(std::span<const uint8_t> src, size_t size) {
   Bytes dst(size);
   if (ZSTD_decompress(dst.data(), size, src.data(), src.size()) != size) {
     throw std::runtime_error("Bad Zstd payload");
@@ -59,14 +60,16 @@ bool gridLayout(const Cloud& c) {
   }
   return std::all_of(c.fields.begin() + 3, c.fields.end(), [](auto& f) { return f.offset >= 12; });
 }
-bool quantize(Cloud& c, double step) {
+bool quantize(Cloud& c, double step, const Origin& origin, bool native) {
   for (size_t p = 0; p < c.data.size(); p += c.point_step) {
     for (size_t j = p; j < p + 12; j += 4) {
       float x;
       std::memcpy(&x, c.data.data() + j, 4);
-      double q = std::round(double(x) / step);
+      double offset = origin[(j - p) / 4];
+      double q = std::round((double(x) - offset) / step);
       // Grid indices must survive FLOAT32 storage and native Cloudini v6 coding exactly.
-      if (!std::isfinite(q) || std::abs(q) > 8388607 || std::abs(q * step) > std::numeric_limits<float>::max()) {
+      if (!std::isfinite(q) || q < (native ? -8388608 : -8388607) || q > 8388607 ||
+          std::abs(offset + q * step) > std::numeric_limits<float>::max()) {
         return false;
       }
       float cell = q == 0 ? 0.f : float(q);
@@ -75,24 +78,6 @@ bool quantize(Cloud& c, double step) {
   }
   return true;
 }
-void restoreMetres(Cloud& c, double step) {
-  if (!gridLayout(c)) {
-    throw std::runtime_error("Invalid quantized layout");
-  }
-  for (size_t p = 0; p < c.data.size(); p += c.point_step) {
-    for (size_t j = p; j < p + 12; j += 4) {
-      float q;
-      std::memcpy(&q, c.data.data() + j, 4);
-      if (!std::isfinite(q) || std::abs(q) > 8388607 || std::trunc(q) != q ||
-          std::abs(q * step) > std::numeric_limits<float>::max()) {
-        throw std::runtime_error("Invalid grid cell");
-      }
-      float x = float(q * step);
-      std::memcpy(c.data.data() + j, &x, 4);
-    }
-  }
-}
-
 // Derive the same header on both ends. Use opaque Zstd for row padding,
 // arrays, overlapping fields and other layouts outside this profile.
 std::optional<Cloudini::EncodingInfo> profile(const Cloud& c, bool grid) {
@@ -136,7 +121,7 @@ std::optional<Cloudini::EncodingInfo> profile(const Cloud& c, bool grid) {
   return info;
 }
 
-Entry independent(const std::string& topic, const Cloud& c, bool grid) {
+Entry independent(const std::string& topic, const Cloud& c, bool grid, bool native) {
   if (c.data.size() != sizeOf(c)) {
     throw std::runtime_error("Invalid data length");
   }
@@ -152,7 +137,20 @@ Entry independent(const std::string& topic, const Cloud& c, bool grid) {
     e.payload.resize(encoder.encode({c.data.data(), c.data.size()}, out, false));
   } else {
     e.mode = Entry::ZSTD;
-    e.payload = compress(c.data);
+    if (native && grid) {
+      Bytes bytes = c.data;
+      for (size_t p = 0; p < bytes.size(); p += c.point_step) {
+        for (size_t a = p; a < p + 12; a += 4) {
+          float f;
+          std::memcpy(&f, &bytes[a], 4);
+          int32_t q = f;
+          std::memcpy(&bytes[a], &q, 4);
+        }
+      }
+      e.payload = compress(bytes);
+    } else {
+      e.payload = compress(c.data);
+    }
   }
   return e;
 }
@@ -281,14 +279,84 @@ Bytes references(const Refs& refs, size_t total, bool ordered) {
   return planes;
 }
 
+// v4 encoder holds exactly representable cell indices in the V6 encoder's
+// FLOAT32 input slots. The decoder works directly on the signed int32 slots.
+template <bool Decode>
+void arithmeticResidual(
+    Bytes& data, const Cloud& c, const Cloud& base, const Refs& refs, const std::optional<Transform>& matrix) {
+  auto read = [](const uint8_t* p) -> int32_t {
+    if constexpr (Decode) {
+      int32_t q;
+      std::memcpy(&q, p, 4);
+      return q;
+    } else {
+      float q;
+      std::memcpy(&q, p, 4);
+      return int32_t(q);
+    }
+  };
+  const size_t overlap = std::min(c.point_step, base.point_step);
+  for (size_t i = 0; i < refs.size(); ++i) {
+    auto* point = data.data() + i * c.point_step;
+    int32_t prediction[3]{};
+    if (refs[i]) {
+      if (refs[i] > base.data.size() / base.point_step) {
+        throw std::runtime_error("Invalid reference");
+      }
+      auto* src = base.data.data() + size_t(refs[i] - 1) * base.point_step;
+      for (int j = 0; j < 3; ++j) {
+        prediction[j] = read(src + 4 * j);
+      }
+      if (matrix) {
+        auto& m = *matrix;
+        auto xyz = std::to_array(prediction);
+        for (int j = 0; j < 3; ++j) {
+          double v = m[4 * j + 3];
+          for (int k = 0; k < 3; ++k) {
+            v = std::fma(double(xyz[k]), m[4 * j + k], v);
+          }
+          if (std::isfinite(v)) {
+            prediction[j] = int32_t(std::round(std::clamp(v, -8388608., 8388607.)));
+          }
+        }
+      }
+      for (size_t j = 12; j < overlap; ++j) {
+        point[j] ^= src[j];
+      }
+    }
+    for (int j = 0; j < 3; ++j) {
+      auto* p = point + 4 * j;
+      if constexpr (Decode) {
+        uint32_t u;
+        std::memcpy(&u, p, 4);
+        int64_t delta = (u & 1) ? -int64_t(u >> 1) - 1 : int64_t(u >> 1);
+        auto value = delta + prediction[j];
+        if (value < -8388608 || value > 8388607) {
+          throw std::runtime_error("Invalid cell residual");
+        }
+        int32_t q = value;
+        std::memcpy(p, &q, 4);
+      } else {
+        int32_t d = read(p) - prediction[j];
+        uint32_t u = d < 0 ? uint32_t(-2 * d - 1) : uint32_t(2 * d);
+        std::memcpy(p, &u, 4);
+      }
+    }
+  }
+}
+
 void candidate(
     Entry& entry, const Cloud& c, const Cloud& base, uint32_t index, const Refs& refs,
-    const std::optional<Transform>& matrix, bool grid) {
+    const std::optional<Transform>& matrix, bool grid, bool arithmetic) {
   bool ordered = refs.front() && std::adjacent_find(refs.begin(), refs.end(), std::greater_equal<>()) == refs.end();
   auto block = references(refs, base.data.size() / base.point_step, ordered);
   uint8_t flags = ordered ? bitmap : 0;
   Bytes diff = c.data;
-  apply(diff, c, base, refs, matrix, grid);
+  if (arithmetic) {
+    arithmeticResidual<false>(diff, c, base, refs, matrix);
+  } else {
+    apply(diff, c, base, refs, matrix, grid);
+  }
   if (std::any_of(diff.begin(), diff.end(), [](uint8_t b) { return b != 0; })) {
     flags |= residuals;
     // Group bytes by field position. Unchanged fields become long runs of zeros.
@@ -371,7 +439,7 @@ struct Index {
   }
 
   Index(const Cloud& c, uint32_t i) : base(c), index(i), geometry(c), firing(c) {}
-  void tryDelta(Entry& entry, const Cloud& c, bool grid) {
+  void tryDelta(Entry& entry, const Cloud& c, bool grid, bool arithmetic) {
     Geometry g(c);
     if (!geometry.valid || !g.valid || c.is_bigendian != base.is_bigendian || c.header.stamp != base.header.stamp ||
         c.point_step > 256 || base.point_step > 256) {
@@ -432,25 +500,27 @@ struct Index {
     if (!matched) {
       return;
     }
-    candidate(entry, c, base, index, refs, {}, grid);
+    candidate(entry, c, base, index, refs, {}, grid, arithmetic);
     if (used_time && !base.is_bigendian && std::endian::native == std::endian::little) {
       auto matrix = fit(base, c, refs, geometry.offsets, g.offsets);
       if (matrix) {
-        candidate(entry, c, base, index, refs, matrix, grid);
+        candidate(entry, c, base, index, refs, matrix, grid, arithmetic);
       }
     }
   }
 };
 
-void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std::vector<Cloud>& result, bool grid) {
-  if (e.payload.size() < prefix) {
+void restoreDelta(
+    Cloud& c, std::span<const uint8_t> payload, const msg::Bundle& bundle, const std::vector<Cloud>& result, bool grid,
+    const std::vector<Grid>& grids) {
+  if (payload.size() < prefix) {
     throw std::runtime_error("Short delta");
   }
   uint32_t index = 0;
   for (size_t i = 0; i < 4; ++i) {
-    index |= uint32_t(e.payload[i]) << (8 * i);
+    index |= uint32_t(payload[i]) << (8 * i);
   }
-  auto flags = e.payload[4];
+  auto flags = payload[4];
   if (index >= result.size() || bundle.entries[index].mode == Entry::DELTA || flags > 7) {
     throw std::runtime_error("Invalid base or flags");
   }
@@ -463,15 +533,15 @@ void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std
   std::optional<Transform> matrix;
   if (flags & affine) {
     header += sizeof(Transform);
-    if (e.payload.size() < header || c.is_bigendian || std::endian::native != std::endian::little) {
+    if (payload.size() < header || c.is_bigendian || std::endian::native != std::endian::little) {
       throw std::runtime_error("Invalid transform");
     }
     matrix.emplace();
-    std::memcpy(matrix->data(), e.payload.data() + prefix, sizeof(Transform));
+    std::memcpy(matrix->data(), payload.data() + prefix, sizeof(Transform));
   }
   size_t n = sizeOf(c), count = n / c.point_step, total = base.data.size() / base.point_step;
   size_t offset = (flags & bitmap) ? (total + 7) / 8 : 4 * count;
-  auto block = expand(Bytes(e.payload.begin() + header, e.payload.end()), offset + ((flags & residuals) ? n : 0));
+  auto block = expand(payload.subspan(header), offset + ((flags & residuals) ? n : 0));
   Refs refs(count);
   if (flags & bitmap) {
     size_t pos = 0;
@@ -503,12 +573,33 @@ void restoreDelta(Cloud& c, const Entry& e, const msg::Bundle& bundle, const std
       }
     }
   }
+  if (bundle.version == 4) {
+    if (grids.back().resolution != grids[index].resolution || grids.back().origin != grids[index].origin) {
+      throw std::runtime_error("Mixed grid reference");
+    }
+    if (grid) {
+      if (!gridLayout(base) || !gridLayout(c)) {
+        throw std::runtime_error("Invalid arithmetic layout");
+      }
+      arithmeticResidual<true>(c.data, c, base, refs, matrix);
+      return;
+    }
+  }
   apply(c.data, c, base, refs, matrix, grid);
 }
 }  // namespace
 
 msg::Bundle pack(
-    const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution) {
+    const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution,
+    Origin origin, bool arithmetic) {
+  for (double v : origin) {
+    if (!std::isfinite(v)) {
+      throw std::invalid_argument("Nonfinite origin");
+    }
+  }
+  if (origin != Origin{}) {
+    arithmetic = true;
+  }
   if (!std::isfinite(resolution) || resolution < 0) {
     throw std::invalid_argument("Invalid resolution");
   }
@@ -516,7 +607,7 @@ msg::Bundle pack(
     throw std::runtime_error("Topic count mismatch");
   }
   msg::Bundle bundle;
-  bundle.version = resolution > 0 ? 3 : 2;
+  bundle.version = resolution > 0 ? (arithmetic ? 4 : 3) : 2;
   Cloud::ConstSharedPtr parent;
   bool parent_grid = false;
   if (bases.empty() || bases.front() != 0 || bases.back() >= clouds.size() ||
@@ -539,57 +630,90 @@ msg::Bundle pack(
     bool grid = false;
     if (resolution > 0 && gridLayout(*cloud)) {
       auto copy = std::make_shared<Cloud>(*cloud);
-      if (quantize(*copy, resolution)) {
+      if (quantize(*copy, resolution, origin, arithmetic)) {
         grid = true;
         cloud = std::move(copy);
       }
     }
-    auto entry = independent(topics[i], *cloud, grid);
+    auto entry = independent(topics[i], *cloud, grid, arithmetic);
     if (is_base) {
       parent = cloud;
       parent_grid = grid;
       index.emplace(*parent, bundle.entries.size());
     } else if (index && parent_grid == grid) {
-      index->tryDelta(entry, *cloud, grid);
+      index->tryDelta(entry, *cloud, grid, grid && arithmetic);
     }
-    if (bundle.version == 3) {
-      uint64_t bits = std::bit_cast<uint64_t>(grid ? resolution : 0.);
-      for (int b = 0; b < 8; ++b) {
-        entry.payload.push_back(uint8_t(bits >> (8 * b)));
+    if (bundle.version >= 3) {
+      auto append = [&](double value) {
+        auto bits = std::bit_cast<uint64_t>(value);
+        for (int b = 0; b < 8; ++b) {
+          entry.payload.push_back(uint8_t(bits >> (8 * b)));
+        }
+      };
+      if (bundle.version == 4) {
+        for (double v : origin) {
+          append(v);
+        }
       }
+      append(grid ? resolution : 0.);
     }
     bundle.entries.push_back(std::move(entry));
   }
   return bundle;
 }
 
-std::vector<Cloud> unpack(const msg::Bundle& bundle) {
-  if ((bundle.version < 1 || bundle.version > 3) || bundle.entries.empty()) {
+Decoded decode(const msg::Bundle& bundle, const Options& options) {
+  if (!std::isfinite(options.resolution) || options.resolution < 0) {
+    throw std::invalid_argument("Invalid output resolution");
+  }
+  if (options.origin) {
+    for (double v : *options.origin) {
+      if (!std::isfinite(v)) {
+        throw std::invalid_argument("Invalid output origin");
+      }
+    }
+  }
+  if (bundle.version < 1 || bundle.version > 4 || bundle.entries.empty()) {
     throw std::runtime_error("Invalid bundle");
   }
-  std::vector<Cloud> result;
-  std::vector<double> steps;
+  Decoded decoded;
+  auto& result = decoded.clouds;
+  auto& grids = decoded.grids;
+  result.reserve(bundle.entries.size());
   for (auto& source : bundle.entries) {
-    std::optional<Entry> stripped;
-    double step = 0;
-    if (bundle.version == 3) {
-      if (source.payload.size() < 8) {
-        throw std::runtime_error("Missing grid resolution");
+    std::span<const uint8_t> payload(source.payload);
+    Grid grid;
+    if (bundle.version >= 3) {
+      size_t trailer = bundle.version == 4 ? 32 : 8;
+      if (source.payload.size() < trailer) {
+        throw std::runtime_error("Missing grid metadata");
       }
-      uint64_t bits = 0;
-      auto n = source.payload.size() - 8;
-      for (int b = 0; b < 8; ++b) {
-        bits |= uint64_t(source.payload[n + b]) << (8 * b);
+      size_t pos = source.payload.size() - trailer;
+      auto read = [&]() {
+        uint64_t bits = 0;
+        for (int b = 0; b < 8; ++b) {
+          bits |= uint64_t(source.payload[pos++]) << (8 * b);
+        }
+        double x = std::bit_cast<double>(bits);
+        if (!std::isfinite(x)) {
+          throw std::runtime_error("Nonfinite grid metadata");
+        }
+        return x;
+      };
+      if (bundle.version == 4) {
+        for (auto& v : grid.origin) {
+          v = read();
+        }
       }
-      step = std::bit_cast<double>(bits);
-      if (!std::isfinite(step) || step < 0) {
+      grid.resolution = read();
+      if (grid.resolution < 0) {
         throw std::runtime_error("Invalid grid resolution");
       }
-      stripped.emplace(source);
-      stripped->payload.resize(n);
-      steps.push_back(step);
+      payload = payload.first(payload.size() - trailer);
     }
-    auto& e = stripped ? *stripped : source;
+    grids.push_back(grid);
+    double step = grid.resolution;
+    auto& e = source;
     if (!e.layout.data.empty()) {
       throw std::runtime_error("Unexpected layout data");
     }
@@ -602,18 +726,38 @@ std::vector<Cloud> unpack(const msg::Bundle& bundle) {
       }
       Cloudini::PointcloudDecoder decoder;
       c.data.resize(n);
-      decoder.decode(*info, {e.payload.data(), e.payload.size()}, Cloudini::BufferView(c.data.data(), n));
+      Cloudini::ConstBufferView input(payload.data(), payload.size());
+      Cloudini::BufferView output(c.data.data(), n);
+      if (bundle.version == 4 && step) {
+        decoder.decodeGrid(*info, input, output);
+      } else {
+        decoder.decode(*info, input, output);
+      }
     } else if (e.mode == Entry::ZSTD) {
-      c.data = expand(e.payload, n);
+      c.data = expand(payload, n);
+      if (bundle.version == 4 && step) {
+        if (!gridLayout(c)) {
+          throw std::runtime_error("Invalid stored grid");
+        }
+        for (size_t p = 0; p < n; p += c.point_step) {
+          for (size_t j = p; j < p + 12; j += 4) {
+            int32_t v;
+            std::memcpy(&v, c.data.data() + j, 4);
+            if (v < -8388608 || v > 8388607) {
+              throw std::runtime_error("Invalid stored cell");
+            }
+          }
+        }
+      }
     } else if (e.mode == Entry::DELTA && bundle.version >= 2) {
-      restoreDelta(c, e, bundle, result, step > 0);
+      restoreDelta(c, payload, bundle, result, step > 0, grids);
     } else if (e.mode == Entry::DELTA && !result.empty()) {
       auto& base = result.front();
       if (!Geometry(c).valid || !Geometry(base).valid || c.point_step < 4 || base.point_step < 4) {
         throw std::runtime_error("Invalid delta layout");
       }
       size_t count = n / c.point_step;
-      auto delta = expand(e.payload, n + 4 * count);
+      auto delta = expand(payload, n + 4 * count);
       c.data.assign(delta.begin() + 4 * count, delta.end());
       uint32_t ref = 0;
       for (size_t i = 0; i < count; ++i) {
@@ -627,11 +771,22 @@ std::vector<Cloud> unpack(const msg::Bundle& bundle) {
     }
     result.push_back(std::move(c));
   }
-  for (size_t i = 0; i < steps.size(); ++i) {
-    if (steps[i] > 0) {
-      restoreMetres(result[i], steps[i]);
+  Options fallback = options;
+  if (!fallback.resolution) {
+    for (auto& g : grids) {
+      if (g.resolution) {
+        fallback.resolution = g.resolution;
+        break;
+      }
     }
   }
-  return result;
+  for (size_t i = 0; i < result.size(); ++i) {
+    formatOutput(
+        result[i], grids[i], bundle.version == 4 && grids[i].resolution > 0, grids[i].resolution ? options : fallback);
+  }
+  return decoded;
+}
+std::vector<Cloud> unpack(const msg::Bundle& bundle) {
+  return decode(bundle).clouds;
 }
 }  // namespace cloudini_bundle

@@ -1809,6 +1809,44 @@ bool decodeV6FloatColumnBlocks(
 #endif
 
 // The geometry section of a chunk of n points, after its header.
+// Native signed cells for shared LiDAR bundles. Only one axis of history
+// is needed. Masked zeros repeat predictor history but emit an actual zero.
+void decodeGridSection(const V6GeometryHeader& h, ConstBufferView& input, uint8_t* points, size_t stride, size_t n) {
+  if (h.mode == V6GeometryMode::Raw || h.mask == V6MaskKind::NaN) {
+    throw std::runtime_error("V6: expected finite predicted grid");
+  }
+  thread_local std::vector<int32_t> history;
+  history.resize(n);
+  withV6Predictor(h.predictor, [&](auto tag) {
+    for (size_t axis = 0; axis < 3; ++axis) {
+      const auto* ptr = input.data();
+      const auto* end = ptr + (axis < 2 ? h.stream_bytes[axis] : input.size());
+      for (size_t i = 0; i < n; ++i) {
+        int32_t cell = 0;
+        if (h.valid_bits.empty() || (h.valid_bits[i / 8] & (1u << (i % 8)))) {
+          int64_t diff = 0;
+          if (!v6ReadResidual<true>(ptr, end, diff)) {
+            throw std::runtime_error("V6: nonfinite grid");
+          }
+          auto pred = v6Predict<decltype(tag)::value, false>(history.data(), i, h.lag);
+          auto value = wrapV6(uint64_t(pred) + uint64_t(diff));
+          if (value < -8388608 || value > 8388607) {
+            throw std::runtime_error("V6: grid overflow");
+          }
+          history[i] = cell = static_cast<int32_t>(value);
+        } else {
+          history[i] = i ? history[i - 1] : 0;
+        }
+        std::memcpy(points + i * stride + 4 * axis, &cell, 4);
+      }
+      if (axis < 2 && ptr != end) {
+        throw std::runtime_error("V6: invalid grid stream size");
+      }
+      input.trim_front(ptr - input.data());
+    }
+  });
+}
+
 void decodeV6GeometrySection(
     const V6GeometryHeader& header, const V6Geometry& geometry, ConstBufferView& input, uint8_t* points,
     size_t point_step, size_t n) {
@@ -1916,7 +1954,7 @@ void decodeV6RegularFields(
 
 void DecodeV6Stage1Chunk(
     const EncodingInfo& info, std::vector<std::unique_ptr<FieldDecoder>>& decoders, ConstBufferView& encoded_view,
-    BufferView& output_buffer, size_t expected_points) {
+    BufferView& output_buffer, size_t expected_points, bool cells) {
   const size_t n = expected_points;
   if (n == 0) {
     throw std::runtime_error("V6 chunks require an expected point count");
@@ -1927,7 +1965,11 @@ void DecodeV6Stage1Chunk(
   uint8_t* points = output_buffer.data();
 
   const V6GeometryHeader header = readV6GeometryHeader(encoded_view, n);
-  decodeV6GeometrySection(header, makeV6Geometry(info), encoded_view, points, info.point_step, n);
+  if (cells) {
+    decodeGridSection(header, encoded_view, points, info.point_step, n);
+  } else {
+    decodeV6GeometrySection(header, makeV6Geometry(info), encoded_view, points, info.point_step, n);
+  }
   decodeV6RegularFields(info, decoders, encoded_view, points, n);
   DecodeAdaptiveIntSections(info, encoded_view, points, info.point_step, n);
   if (!encoded_view.empty()) {
