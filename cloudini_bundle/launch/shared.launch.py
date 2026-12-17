@@ -14,7 +14,9 @@ def generate_launch_description():
             parameters=[{"mode": mode, "topics": LaunchConfiguration("topics"),
                          "bundle_topic": LaunchConfiguration("bundle_topic")},
                         {"resolution": LaunchConfiguration("resolution"), "residual_mode": "signed",
-                         "storage_mode": LaunchConfiguration("storage_mode")}
+                         "storage_mode": LaunchConfiguration("storage_mode"),
+                         "coordinate_format": LaunchConfiguration("coordinate_format"),
+                         "geometry_codec": LaunchConfiguration("geometry_codec")}
                         if mode == "encode" else {"prefix": LaunchConfiguration("prefix")}],
             extra_arguments=[{"use_intra_process_comms": True}],
         )
@@ -25,6 +27,8 @@ def generate_launch_description():
         DeclareLaunchArgument("bundle_topic", default_value="/cloudini/bundle"),
         DeclareLaunchArgument("prefix", default_value="/restored"),
         DeclareLaunchArgument("storage_mode", default_value="auto"),
+        DeclareLaunchArgument("coordinate_format", default_value="auto"),
+        DeclareLaunchArgument("geometry_codec", default_value="default"),
         DeclareLaunchArgument("resolution", default_value="0.0"),
         ComposableNodeContainer(
             name="cloudini_container", namespace="", package="rclcpp_components",

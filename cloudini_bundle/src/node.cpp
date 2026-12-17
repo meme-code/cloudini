@@ -26,6 +26,7 @@ class BundleNode : public rclcpp::Node {
   std::chrono::milliseconds timeout_{100};
   Options options_;
   std::vector<std::string> selected_;
+  GeometryCodec geometry_ = GeometryCodec::Default;
   Storage storage_ = Storage::Auto;
   bool arithmetic_ = false;
   std::vector<rclcpp::Publisher<msg::FixedCloud>::SharedPtr> fixed_;
@@ -38,7 +39,7 @@ class BundleNode : public rclcpp::Node {
       publisher_->publish(
           std::make_unique<Bundle>(pack(
               topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_,
-              storage_)));
+              storage_, geometry_)));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -117,6 +118,26 @@ class BundleNode : public rclcpp::Node {
     }
     if (mode == "encode") {
       auto storage = declare_parameter<std::string>("storage_mode", "auto");
+      auto format = declare_parameter<std::string>("coordinate_format", "auto");
+      auto codec = declare_parameter<std::string>("geometry_codec", "default");
+      if (format != "auto") {
+        if (storage != "auto" || (format != "float" && format != "fixed32" && format != "packed24")) {
+          throw std::invalid_argument("Use coordinate_format float, fixed32 or packed24 with storage_mode auto");
+        }
+        storage = format;
+      }
+      if (codec == "raw") {
+        geometry_ = GeometryCodec::Raw;
+      } else if (codec == "predictive") {
+        geometry_ = GeometryCodec::Predictive;
+      } else if (codec == "adaptive") {
+        geometry_ = GeometryCodec::Adaptive;
+      } else if (codec != "default") {
+        throw std::invalid_argument("Expected default, raw, predictive or adaptive geometry_codec");
+      }
+      if (geometry_ != GeometryCodec::Default && (storage == "auto" || storage == "predictive")) {
+        throw std::invalid_argument("Set coordinate_format when selecting geometry_codec");
+      }
       if (storage == "float") {
         storage_ = Storage::Float;
       } else if (storage == "fixed32") {

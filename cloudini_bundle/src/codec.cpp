@@ -136,18 +136,22 @@ Entry metadata(const std::string& topic, const Cloud& c) {
   return e;
 }
 
+void encodeProfile(Entry& e, const Cloud& c, const Cloudini::EncodingInfo& info, const Axes* axes) {
+  e.mode = Entry::CLOUDINI;
+  Cloudini::PointcloudEncoder encoder(info);
+  e.payload.resize(Cloudini::MaxCompressedSize(info, sizeOf(c) / c.point_step, false));
+  Cloudini::BufferView out(e.payload.data(), e.payload.size());
+  Cloudini::ConstBufferView records(c.data.data(), c.data.size());
+  if (axes) {
+    e.payload.resize(encoder.encodeGrid(records, {(*axes)[0], (*axes)[1], (*axes)[2]}, out));
+  } else {
+    e.payload.resize(encoder.encode(records, out, false));
+  }
+}
+
 void encodeIndependent(Entry& e, const Cloud& c, bool grid, bool native, const Axes* axes = nullptr) {
   if (auto info = profile(c, grid)) {
-    e.mode = Entry::CLOUDINI;
-    Cloudini::PointcloudEncoder encoder(*info);
-    e.payload.resize(Cloudini::MaxCompressedSize(*info, sizeOf(c) / c.point_step, false));
-    Cloudini::BufferView out(e.payload.data(), e.payload.size());
-    Cloudini::ConstBufferView records(c.data.data(), c.data.size());
-    if (axes) {
-      e.payload.resize(encoder.encodeGrid(records, {(*axes)[0], (*axes)[1], (*axes)[2]}, out));
-    } else {
-      e.payload.resize(encoder.encode(records, out, false));
-    }
+    encodeProfile(e, c, *info, axes);
   } else {
     e.mode = Entry::ZSTD;
     if (native && grid) {
@@ -463,6 +467,25 @@ struct Native {
   }
 };
 
+// The entry tag describes the independent codec. The envelope still
+// determines the coordinate width of raw planes and cross-topic corrections.
+void encodeGeometry(Entry& e, const Cloud& c, const Native* columns, GeometryCodec codec) {
+  if (codec != GeometryCodec::Raw) {
+    if (auto info = profile(c, columns != nullptr)) {
+      encodeProfile(e, c, *info, columns ? &columns->cells : nullptr);
+      if (codec == GeometryCodec::Predictive) {
+        return;
+      }
+    }
+  }
+  // Unsupported layouts and empty entries use the version's raw encoding.
+  auto raw = columns ? compress(columns->planes(c)) : compress(c.data);
+  if (e.payload.empty() || raw.size() <= e.payload.size()) {
+    e.mode = Entry::ZSTD;
+    e.payload = std::move(raw);
+  }
+}
+
 void candidate(
     Entry& entry, const Cloud& c, const Cloud& base, uint32_t index, const Refs& refs,
     const std::optional<Transform>& matrix, bool grid, bool arithmetic, const Native* parent, const Native* native) {
@@ -760,6 +783,18 @@ void restoreDelta(
 msg::Bundle pack(
     const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution,
     Origin origin, bool arithmetic, Storage storage) {
+  return pack(topics, clouds, bases, resolution, origin, arithmetic, storage, GeometryCodec::Default);
+}
+
+msg::Bundle pack(
+    const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution,
+    Origin origin, bool arithmetic, Storage storage, GeometryCodec geometry) {
+  if (geometry != GeometryCodec::Default && (storage == Storage::Auto || storage == Storage::Predictive)) {
+    throw std::invalid_argument("Explicit geometry codec requires float, fixed32 or packed24");
+  }
+  if (geometry == GeometryCodec::Default) {
+    geometry = storage == Storage::Float ? GeometryCodec::Predictive : GeometryCodec::Raw;
+  }
   const bool predictive = storage == Storage::Predictive;
   const bool fixed = predictive || storage == Storage::Fixed32 || storage == Storage::Packed24;
   if (storage == Storage::Float && (resolution != 0 || origin != Origin{})) {
@@ -828,11 +863,12 @@ msg::Bundle pack(
     }
     auto entry = metadata(topics[i], *cloud);
     bool exact = fixed && index && index->trySubset(entry, *cloud, *columns);
-    if (!exact && (!fixed || predictive)) {
-      encodeIndependent(entry, *cloud, grid, arithmetic, predictive ? &columns->cells : nullptr);
-    } else if (!exact) {
-      entry.mode = Entry::ZSTD;
-      entry.payload = compress(columns->planes(*cloud));
+    if (!exact) {
+      if (storage == Storage::Auto || predictive) {
+        encodeIndependent(entry, *cloud, grid, arithmetic, predictive ? &columns->cells : nullptr);
+      } else {
+        encodeGeometry(entry, *cloud, fixed ? &*columns : nullptr, geometry);
+      }
     }
     if (is_base) {
       parent = cloud;

@@ -62,8 +62,7 @@ std::shared_ptr<Columns> allocate(const EncodingInfo& info, size_t n) {
   return c;
 }
 void readBase(const Entry& e, Span payload, Columns& c) {
-  if (e.plane_bytes) {
-    valid(e.codec == Codec::Zstd);
+  if (e.plane_bytes && e.codec == Codec::Zstd) {
     const size_t w = e.plane_bytes, n = c.size();
     auto data = inflate(payload, n * (c.stride - 12 + 3 * w));
     for (size_t a = 0; a < 3; ++a) {

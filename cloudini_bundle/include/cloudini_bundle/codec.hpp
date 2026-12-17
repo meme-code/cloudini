@@ -18,6 +18,7 @@ struct Grid {
 };
 // Encoder storage on the wire, independent of the decoder output format.
 enum class Storage { Auto, Float, Fixed32, Packed24, Predictive };
+enum class GeometryCodec { Default, Raw, Predictive, Adaptive };
 enum class Output { PointCloud2, Fixed32, Packed24 };
 struct Options {
   Output mode = Output::PointCloud2;
@@ -31,6 +32,10 @@ struct Decoded {
 msg::Bundle pack(
     const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases = {0},
     double resolution = 0.0, Origin origin = {}, bool arithmetic = false, Storage storage = Storage::Auto);
+// Select the independent geometry codec separately for Float, Fixed32 or Packed24.
+msg::Bundle pack(
+    const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution,
+    Origin origin, bool arithmetic, Storage storage, GeometryCodec geometry);
 Decoded decode(const msg::Bundle& bundle, const Options& options = {});
 std::vector<Cloud> unpack(const msg::Bundle& bundle);
 // Only listed topics and their bases are decoded. Output follows bundle order.

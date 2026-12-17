@@ -41,9 +41,43 @@ in wire order, skipping absent optional topics.
 ## Encoder storage on /cloudini/bundle
 
 Keep one `cloudini_bundle/msg/Bundle` topic and choose its representation
-on the **encoder** with `storage_mode`. Record only the bundle for these clouds.
+on the **encoder** with `coordinate_format` and `geometry_codec`. Record only the bundle for these clouds.
 The decoder detects the version per message. Its independent `output_mode`
 still defaults to metric PointCloud2.
+
+```bash
+ros2 run cloudini_bundle bundle_node --ros-args \
+  -p topics:="[/livox/lidar, /lidar/points_ground, /lidar/points_obstacle]" \
+  -p coordinate_format:=packed24 -p geometry_codec:=predictive -p resolution:=0.001
+```
+
+| coordinate_format | Bundle | raw | predictive |
+| --- | --- | --- | --- |
+| float | v2 | Zstd over original records | Lossless Cloudini float XOR prediction |
+| fixed32 | v5 | Four byte planes per axis | Integer prediction and variable-length residuals |
+| packed24 | v6 | Three byte planes per axis | Integer prediction and variable-length residuals |
+
+`geometry_codec:=adaptive` tries both independent encodings, keeps the smaller
+payload per entry (raw wins ties), then compares with cross-topic delta coding.
+The direct bitmap shortcut applies first. Every codec keeps cross-topic
+sharing enabled. Empty entries and layouts outside the Cloudini field
+profile use raw compression. Float requires zero resolution and origin.
+Fixed formats share the same signed 24-bit grid. Predictive base payloads
+are identical for both widths. Raw entries and cross-topic residuals retain
+the selected width.
+
+**Upgrade ROS readers and Foxglove (1.8.0+) before using predictive or
+adaptive v5/v6.** Older readers reject CLOUDINI entries inside v5/v6.
+For existing v4 readers, use `storage_mode:=predictive` instead.
+No new ROS message definitions are required.
+
+For C++, use the last two arguments of `pack`, for example
+`pack(names, clouds, bases, 0.001, {}, true, Storage::Packed24, GeometryCodec::Predictive)`.
+The launch file accepts the same ROS parameters. Leave `storage_mode` at
+`auto` when specifying `coordinate_format`. The legacy format names
+`float`, `fixed32`, and `packed24` in `storage_mode` also accept an explicit
+geometry codec. When `geometry_codec` is omitted or `default`, these
+presets retain the original behavior.
 
 | storage_mode | Version | Coordinate representation before compression |
 | --- | --- | --- |
@@ -63,8 +97,7 @@ ros2 bag record /cloudini/bundle
 Run the recorder in a second terminal. For the launch file, pass
 `storage_mode:=predictive resolution:=0.001`. In C++ pass
 `Storage::Predictive`, `Storage::Fixed32` or `Storage::Packed24` as the final argument to `pack`.
-Upgrade readers before recording v5/v6, including Foxglove extension 1.7.0
-or newer. These new formats do not change the ROS message definitions.
+
 
 Predictive, fixed32 and packed24 require a positive metric resolution. The encoder computes
 `round((x-origin)/resolution)` once per axis directly into three INT32
@@ -82,7 +115,7 @@ fallback. Derived entries use v4 references and signed corrections. Existing
 v4 readers work unchanged. To compare against the original v4 encoder, use
 `storage_mode:=auto residual_mode:=signed` with the same positive resolution.
 
-In fixed32 and packed24 modes independent entries use Zstd over byte planes. XYZ planes come first, axis
+In fixed32 and packed24 modes raw independent entries use Zstd over byte planes. XYZ planes come first, axis
 by axis, least significant byte first, followed by one plane per original
 attribute or padding byte. The layout describes the original PointCloud2.
 Delta entries use the v4 reference format, signed ZigZag XYZ corrections and
@@ -101,8 +134,8 @@ and median thread CPU time per group with the recording fixtures using
 `--obb /tmp/labels/*.cdr`. This measures encoding only, excluding ROS
 serialization, disk I/O and bag container overhead. The benchmark compares
 all three decoder outputs with original v4, checks the compressed base
-entries and reports how many complete bundles match. It rotates five
-modes over ten timed passes after one warmup at 1 mm and zero origin.
+entries and reports how many complete bundles match. It rotates eleven
+modes over eleven timed passes after one warmup at 1 mm and zero origin.
 
 ## ROS 2 composition
 

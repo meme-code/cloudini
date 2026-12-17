@@ -87,6 +87,23 @@ int main() {
     auto b =
         std::make_shared<msg::Bundle>(pack({"/a", "/b", "/empty"}, {a, changed, empty}, {0}, .25, origin, false, mode));
     require(b->version == (w == 4 ? 5 : 6));
+    auto encode = [&](GeometryCodec codec) {
+      return pack({"/a", "/b", "/empty"}, {a, changed, empty}, {0}, .25, origin, false, mode, codec);
+    };
+    require(encode(GeometryCodec::Raw) == *b);
+    auto predicted = encode(GeometryCodec::Predictive);
+    require(predicted.version == b->version && predicted.entries[0] == wire.entries[0]);
+    require(predicted.entries[1].mode == msg::Entry::DELTA && predicted.entries[2].mode == msg::Entry::ZSTD);
+    require(decodeSelected(predicted, {"/b"}).clouds.at(0) == *changed);
+    auto adaptive = encode(GeometryCodec::Adaptive);
+    require(unpack(adaptive) == unpack(predicted));
+    for (size_t i = 0; i < 3; ++i) {
+      require(
+          adaptive.entries[i].payload.size() ==
+          std::min(b->entries[i].payload.size(), predicted.entries[i].payload.size()));
+    }
+    predicted.entries.front().payload.resize(33);
+    rejects([&] { unpack(predicted); });
     auto& e = b->entries[0];
     require(e.mode == msg::Entry::ZSTD && b->entries[1].mode == msg::Entry::DELTA);
     std::vector<uint8_t> planes(1024 * (3 * w + 8));

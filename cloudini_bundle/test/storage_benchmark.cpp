@@ -28,31 +28,69 @@ int main(int argc, char** argv) {
     }
     points += size_t(f[0]->width) * f[0]->height;
   }
-  const std::array modes = {Storage::Float, Storage::Auto, Storage::Fixed32, Storage::Packed24, Storage::Predictive};
-  constexpr size_t N = modes.size();
-  auto encode = [&](const Clouds& f, size_t k) { return pack(names, f, bases, k ? .001 : 0, {}, k == 1, modes[k]); };
-  size_t bytes[N]{}, deltas[N]{}, identical = 0;
+  struct Mode {
+    const char* name;
+    Storage storage;
+    GeometryCodec codec;
+  };
+  using G = GeometryCodec;
+  constexpr Mode modes[] = {
+      {"v4", Storage::Auto, G::Default},
+      {"native-v4", Storage::Predictive, G::Default},
+      {"float/raw", Storage::Float, G::Raw},
+      {"float/predictive", Storage::Float, G::Predictive},
+      {"float/adaptive", Storage::Float, G::Adaptive},
+      {"fixed32/raw", Storage::Fixed32, G::Raw},
+      {"fixed32/predictive", Storage::Fixed32, G::Predictive},
+      {"fixed32/adaptive", Storage::Fixed32, G::Adaptive},
+      {"packed24/raw", Storage::Packed24, G::Raw},
+      {"packed24/predictive", Storage::Packed24, G::Predictive},
+      {"packed24/adaptive", Storage::Packed24, G::Adaptive}};
+  constexpr size_t N = std::size(modes);
+  auto encode = [&](const Clouds& f, size_t k) {
+    auto mode = modes[k];
+    return pack(names, f, bases, mode.storage == Storage::Float ? 0 : .001, {}, k == 0, mode.storage, mode.codec);
+  };
+  size_t bytes[N]{}, deltas[N]{}, predicted[N]{}, identical = 0;
   for (auto& f : frames) {
-    auto reference = encode(f, 1);
+    auto reference = encode(f, 0);
+    std::vector<size_t> minimum;
     for (size_t k = 0; k < N; k++) {
+      auto mode = modes[k];
       auto packet = encode(f, k);
-      if (modes[k] == Storage::Predictive) {
-        check(packet.version == 4);
+      check(
+          packet.version == (mode.storage == Storage::Float      ? 2
+                             : mode.storage == Storage::Fixed32  ? 5
+                             : mode.storage == Storage::Packed24 ? 6
+                                                                 : 4));
+      if (mode.storage == Storage::Predictive) {
         identical += packet == reference;
+      }
+      if (mode.storage == Storage::Predictive || (mode.storage != Storage::Float && mode.codec == G::Predictive)) {
         for (auto i : bases) {
           check(packet.entries[i] == reference.entries[i]);
         }
       }
       bytes[k] += wire(packet);
-      for (auto& e : packet.entries) {
-        deltas[k] += e.mode == msg::Entry::DELTA;
+      if (mode.codec == G::Raw) {
+        minimum.assign(names.size(), SIZE_MAX);
       }
-      if (!k) {
+      for (size_t i = 0; i < packet.entries.size(); ++i) {
+        auto& e = packet.entries[i];
+        deltas[k] += e.mode == msg::Entry::DELTA;
+        predicted[k] += e.mode == msg::Entry::CLOUDINI;
+        if (mode.codec == G::Adaptive) {
+          check(e.payload.size() == minimum[i]);
+        } else if (mode.codec != G::Default) {
+          minimum[i] = std::min(minimum[i], e.payload.size());
+        }
+      }
+      if (mode.storage == Storage::Float) {
         auto restored = unpack(packet);
-        for (size_t i = 0; i < f.size(); i++) {
+        for (size_t i = 0; i < f.size(); ++i) {
           check(restored.at(i) == *f[i]);
         }
-      } else if (k > 1) {
+      } else if (k) {
         for (auto format : {Output::PointCloud2, Output::Fixed32, Output::Packed24}) {
           check(decode(packet, {format}).clouds == decode(reference, {format}).clouds);
         }
@@ -62,8 +100,8 @@ int main(int argc, char** argv) {
   std::cout << "Identical v4 bundles " << identical << "/" << frames.size() << std::endl;
   std::vector<double> samples[N];
   size_t checksum = 0;
-  // Warm up once and rotate every mode through each position twice.
-  for (size_t r = 0; r <= 2 * N; r++) {
+  // Warm up once and rotate every mode through each position once.
+  for (size_t r = 0; r <= N; r++) {
     for (size_t j = 0; j < N; j++) {
       size_t k = (r + j) % N;
       double start = cpu();
@@ -81,8 +119,7 @@ int main(int argc, char** argv) {
   for (size_t k = 0; k < N; k++) {
     auto& t = samples[k];
     std::sort(t.begin(), t.end());
-    std::cout << std::array{"float", "v4", "fixed32", "packed24", "predictive"}[k] << " CDR " << bytes[k]
-              << " bytes/point " << double(bytes[k]) / points << " ms/group " << (t[N - 1] + t[N]) * 0.5 << " deltas "
-              << deltas[k] << std::endl;
+    std::cout << modes[k].name << " CDR " << bytes[k] << " bytes/point " << double(bytes[k]) / points << " ms/group "
+              << t[N / 2] << " deltas " << deltas[k] << " predicted " << predicted[k] << std::endl;
   }
 }

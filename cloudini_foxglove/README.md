@@ -33,7 +33,7 @@ registers topic names at activation. To change the named views' input,
 change `inputTopics` in `src/BundleConverter.ts` and rebuild.
 
 The extension uses the fork's C++ decoder in WebAssembly for bundle
-versions 1–6 (including fixed32 and packed24 storage). It caches one decoded bundle by message identity. The first
+versions 1–6 (including fixed32 and packed24 storage with raw, predictive or adaptive geometry). It caches one decoded bundle by message identity. The first
 matching request decodes all present entries. Each bundle is limited to
 256 entries and 128 MiB of combined payload and decoded record data.
 Only the extension consumes these virtual topics. Use the ROS component

@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0]
+
+Decode predictive and adaptive geometry in v5 and v6 shared bundles.
+
 ## [1.7.0] - 2026-12-16
 
 Decode native INT32 SoA bundles with fixed32 and packed24 storage.
