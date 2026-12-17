@@ -1,6 +1,7 @@
 #include <cmath>
 #include <map>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp_components/register_node_macro.hpp>
 #include <set>
 
 #include "codec.hpp"
@@ -34,7 +35,8 @@ class BundleNode : public rclcpp::Node {
     auto group = pending_.extract(key);
     try {
       publisher_->publish(
-          pack(topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_));
+          std::make_unique<Bundle>(pack(
+              topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_)));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -76,14 +78,14 @@ class BundleNode : public rclcpp::Node {
       auto& clouds = result.clouds;
       for (size_t i = 0; i < clouds.size(); ++i) {
         if (options_.mode == Output::PointCloud2) {
-          outputs_[destinations[i]]->publish(clouds[i]);
+          outputs_[destinations[i]]->publish(std::make_unique<Cloud>(std::move(clouds[i])));
         } else {
           msg::FixedCloud out;
           out.format = options_.mode == Output::Fixed32 ? msg::FixedCloud::FIXED32 : msg::FixedCloud::PACKED24;
           out.origin = result.grids[i].origin;
           out.resolution = result.grids[i].resolution;
           out.cloud = std::move(clouds[i]);
-          fixed_[destinations[i]]->publish(out);
+          fixed_[destinations[i]]->publish(std::make_unique<msg::FixedCloud>(std::move(out)));
         }
       }
     } catch (const std::exception& e) {
@@ -92,7 +94,7 @@ class BundleNode : public rclcpp::Node {
   }
 
  public:
-  BundleNode() : Node("cloudini_bundle") {
+  explicit BundleNode(const rclcpp::NodeOptions& options) : Node("cloudini_bundle", options) {
     topics_ = declare_parameter<std::vector<std::string>>("topics", std::vector<std::string>{});
     if (topics_.size() < 2 || std::set<std::string>(topics_.begin(), topics_.end()).size() != topics_.size()) {
       throw std::runtime_error("Set topics to distinct absolute names, base first");
@@ -195,15 +197,17 @@ class BundleNode : public rclcpp::Node {
           fixed_[i] = create_publisher<msg::FixedCloud>(prefix + topic, 5);
         }
       }
-      subscriber_ = create_subscription<Bundle>(stream, 5, [this](Bundle::ConstSharedPtr b) { restore(*b); });
+      subscriber_ =
+          create_subscription<Bundle>(stream, 5, [this](Bundle::ConstSharedPtr b, const rclcpp::MessageInfo& info) {
+            if (info.get_rmw_message_info().from_intra_process) {
+              RCLCPP_INFO_ONCE(get_logger(), "Received intra-process Cloudini bundle");
+            }
+            restore(*b);
+          });
     } else {
       throw std::runtime_error("Expected encode or decode");
     }
   }
 };
 }  // namespace cloudini_bundle
-int main(int argc, char** argv) {
-  rclcpp::init(argc, argv);
-  rclcpp::spin(std::make_shared<cloudini_bundle::BundleNode>());
-  rclcpp::shutdown();
-}
+RCLCPP_COMPONENTS_REGISTER_NODE(cloudini_bundle::BundleNode)

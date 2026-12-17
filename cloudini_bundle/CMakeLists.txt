@@ -5,6 +5,7 @@ find_package(rosidl_default_generators REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(rclcpp_components REQUIRED)
 find_package(cloudini_lib REQUIRED)
 find_library(ZSTD_LIBRARY zstd REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME} "msg/Entry.msg" "msg/Bundle.msg" "msg/FixedCloud.msg"
@@ -20,13 +21,17 @@ target_include_directories(bundle_codec PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(bundle_codec PUBLIC ${typesupport} ${sensor_msgs_TARGETS}
   cloudini_lib::cloudini_lib ${ZSTD_LIBRARY})
-add_executable(bundle_node src/node.cpp)
-target_link_libraries(bundle_node PRIVATE bundle_codec rclcpp::rclcpp)
+add_library(bundle_component SHARED src/node.cpp)
+target_link_libraries(bundle_component PRIVATE bundle_codec rclcpp::rclcpp rclcpp_components::component)
+rclcpp_components_register_node(bundle_component
+  PLUGIN "cloudini_bundle::BundleNode" EXECUTABLE bundle_node)
+install(TARGETS bundle_component LIBRARY DESTINATION lib)
+install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(TARGETS bundle_codec EXPORT export_bundle_codec LIBRARY DESTINATION lib)
 ament_export_targets(export_bundle_codec HAS_LIBRARY_TARGET)
 ament_export_dependencies(cloudini_lib sensor_msgs)
-install(TARGETS bundle_node DESTINATION lib/${PROJECT_NAME})
+
 if(BUILD_TESTING)
   enable_testing()
   add_executable(views_test test/views.cpp)

@@ -8,6 +8,9 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>rosidl_default_generators</buildtool_depend>
   <depend>rclcpp</depend>
+  <depend>rclcpp_components</depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ros2launch</exec_depend>
   <depend>sensor_msgs</depend>
   <build_depend>eigen</build_depend>
   <depend>cloudini_lib</depend>

@@ -1,7 +1,11 @@
 #pragma once
 #include <array>
+#ifdef CLOUDINI_FOXGLOVE
+#include "bundle_types.hpp"
+#else
 #include <cloudini_bundle/msg/bundle.hpp>
 #include <cloudini_bundle/msg/fixed_cloud.hpp>
+#endif
 #include <cloudini_lib/shared.hpp>
 #include <optional>
 namespace cloudini_bundle {

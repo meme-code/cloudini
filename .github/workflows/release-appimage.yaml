@@ -108,14 +108,18 @@ jobs:
         run: |
           source emsdk/emsdk_env.sh
           cmake --build build_wasm --target cloudini_wasm --parallel
-          cmake --build build_wasm --target cloudini_wasm_single --parallel
+          sudo apt-get update
+          sudo apt-get install -y libeigen3-dev
+          emcmake cmake -S cloudini_foxglove/wasm -B build_foxglove \
+            -DCMAKE_BUILD_TYPE=Release -DEIGEN_INCLUDE_DIR=/usr/include/eigen3
+          cmake --build build_foxglove --target cloudini_wasm_single --parallel
 
       - name: Package WASM artifacts
         run: |
           mkdir -p wasm-release
           cp build_wasm/cloudini_wasm.wasm wasm-release/
           cp build_wasm/cloudini_wasm.js wasm-release/
-          cp build_wasm/cloudini_wasm_single.js wasm-release/
+          cp build_foxglove/cloudini/cloudini_wasm_single.js wasm-release/
           cd wasm-release
           zip -r ../cloudini-wasm-${{ steps.get_version.outputs.VERSION }}.zip .
 
@@ -137,7 +141,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Get version
         id: get_version
@@ -171,7 +175,7 @@ jobs:
 
       - name: Package Foxglove extension (.foxe)
         working-directory: cloudini_foxglove
-        run: npm run package
+        run: npm run package && node test/converters.cjs
 
       - name: Upload Foxglove artifact
         uses: actions/upload-artifact@v7

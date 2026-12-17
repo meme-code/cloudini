@@ -66,7 +66,7 @@ void formatOutput(Cloud& c, Grid& grid, bool native, const Options& options) {
           cell = checked(load<float>(p));
         }
         if (metric || !direct) {
-          double metres = grid.resolution ? grid.origin[a] + cell * grid.resolution : load<float>(p);
+          double metres = grid.resolution ? std::fma(double(cell), grid.resolution, grid.origin[a]) : load<float>(p);
           if (metric) {
             if (!std::isfinite(metres) || std::abs(metres) > std::numeric_limits<float>::max()) {
               throw std::runtime_error("Invalid metric coordinate");

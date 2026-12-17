@@ -1,3 +1,4 @@
+/* eslint-disable filenames/match-exported -- Matches the generated Emscripten filename. */
 export interface EmscriptenModule {
   // Memory management
   _malloc(size: number): number;
@@ -14,12 +15,16 @@ export interface EmscriptenModule {
   HEAPF64: Float64Array;
 
   // Emscripten runtime methods
-  ccall: (ident: string, returnType: string | null, argTypes: string[], args: any[]) => any;
-  cwrap: (ident: string, returnType: string | null, argTypes: string[]) => (...args: any[]) => any;
+  ccall: (ident: string, returnType: string | null, argTypes: string[], args: unknown[]) => unknown;
+  cwrap: (
+    ident: string,
+    returnType: string | null,
+    argTypes: string[],
+  ) => (...args: unknown[]) => unknown;
 }
 
 export interface CloudiniWasmModule extends EmscriptenModule {
-  // Your specific exported functions
+  decodeBundle(bundle: unknown): Uint8Array[] | string;
   _cldn_ComputeCompressedSize(inputPtr: number, inputSize: number, resolution: number): number;
   _cldn_DecodeCompressedData(inputPtr: number, inputSize: number, outputPtr: number): number;
   _cldn_DecodeCompressedMessage(inputPtr: number, inputSize: number, outputPtr: number): number;
@@ -32,5 +37,7 @@ export interface CloudiniWasmModule extends EmscriptenModule {
   _cldn_GetDecodedDataSize(inputPtr: number, inputSize: number): number;
 }
 
-declare function CloudiniModule(): Promise<CloudiniWasmModule>;
+declare function CloudiniModule(options: {
+  onRuntimeInitialized(): void;
+}): Promise<CloudiniWasmModule>;
 export default CloudiniModule;

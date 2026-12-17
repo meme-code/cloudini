@@ -1,5 +1,8 @@
 """Run after sourcing the workspace, on an isolated ROS domain."""
+import os
+import signal
 import subprocess
+import tempfile
 import sys
 import struct
 import random
@@ -36,6 +39,15 @@ def run(stack):
     stack.callback(node.destroy_node)
     topics = ["/base", "/filtered", "/labels", "/body", "/ground", "/optional"]
     binary = get_package_prefix("cloudini_bundle") + "/lib/cloudini_bundle/bundle_node"
+    composed = "--composed" in sys.argv
+    if composed:
+        log = stack.enter_context(tempfile.TemporaryFile())
+        manager = get_package_prefix("rclcpp_components") + "/lib/rclcpp_components/component_container_mt"
+        container = subprocess.Popen([manager,
+                                      "--ros-args", "-r", "__node:=test_container"], start_new_session=True,
+                                     stdout=log, stderr=log)
+        stack.callback(container.wait, timeout=5)
+        stack.callback(os.killpg, container.pid, signal.SIGINT)
     for mode in ["encode", "decode"]:
         extra = []
         if fixed:
@@ -43,14 +55,19 @@ def run(stack):
                      if mode == "encode" else ["-p", "output_mode:=" + fixed])
         if selected and mode == "decode":
             extra += ["-p", "output_topics:=[/filtered,/ground]"]
-        process = subprocess.Popen([
-            binary, "--ros-args", "-r", "__node:=test_" + mode,
+        parameters = [
             "-p", "mode:=" + mode, "-p", "topics:=" + str(topics),
             "-p", "timeout_ms:=1500",
             "-p", "resolution:=" + ("0.01" if lossy else "0.0"),
             "-p", "base_topics:=[/body]", "-p", "optional_topics:=[/optional]",
-        ] + extra)
-        stack.callback(stop, process)
+        ] + extra
+        if composed:
+            subprocess.run(["ros2", "component", "load", "/test_container", "cloudini_bundle",
+                            "cloudini_bundle::BundleNode", "--node-name", "test_" + mode,
+                            "-e", "use_intra_process_comms:=true"] + parameters, check=True, timeout=15)
+        else:
+            process = subprocess.Popen([binary, "--ros-args", "-r", "__node:=test_" + mode] + parameters)
+            stack.callback(stop, process)
     pubs = [node.create_publisher(PointCloud2, t, 5) for t in topics]
     received = [[] for _ in topics]
     bundles = []
@@ -111,6 +128,10 @@ def run(stack):
     wait_for(node, lambda: len(bundles) == 2 and len(received[1]) == 2)
     assert len(bundles[1].entries) == 1
     verify(received[1][-1])
+    if composed:
+        log.seek(0)
+        assert b"Received intra-process Cloudini bundle" in log.read()
+        print("Intra-process delivery confirmed")
     print("Two bases, absent optional topic and missing-base timeout passed")
 
 

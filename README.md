@@ -101,8 +101,8 @@ For more information, see the [cloudini_ros/README.md](cloudini_ros/README.md)
 
 ## Compiling the WASM module
 
-The WebAssembly module is used by the [Foxglove extension](cloudini_foxglove/README.md) and the
-[Python decoder](cloudini_py/README.md). The following instructions assume that you have
+For shared LiDAR bundles, follow the [Foxglove extension build instructions](cloudini_foxglove/README.md).
+The commands below build the standalone module for the [Python decoder](cloudini_py/README.md). The following instructions assume that you have
 [Emscripten installed](https://emscripten.org/docs/getting_started/downloads.html).
 
 ```

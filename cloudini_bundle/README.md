@@ -38,6 +38,33 @@ This works across bundle versions and uses the ordinary record decoder.
 In C++, `decodeSelected(bundle, names, options)` returns the matching entries
 in wire order, skipping absent optional topics.
 
+## ROS 2 composition
+
+Launch both modes of `cloudini_bundle::BundleNode` in a single multithreaded
+container with intra-process communication enabled.
+
+```bash
+ros2 launch cloudini_bundle shared.launch.py \
+  topics:="[/livox/lidar, /lidar/points_ground, /lidar/points_obstacle]" \
+  resolution:=0.001
+```
+
+The launch defaults to lossless. Positive resolution enables signed v4.
+Override `bundle_topic` and `prefix` to change the transport and output
+names. For custom compositions use one plugin instance per mode, distinct
+node names, the standalone parameters and
+`extra_arguments=[{"use_intra_process_comms": True}]` on each component.
+The decoder logs the first confirmed intra-process delivery. The publishers
+transfer message ownership. Encoding and reconstruction still allocate buffers.
+External subscribers such as rosbag and Foxglove still use serialized transport.
+Keep the restored topic names distinct from the inputs to prevent feedback.
+
+The [Foxglove extension](../cloudini_foxglove/README.md) can visualize the
+bundle directly without running a ROS decoder. To verify actual intra-process
+delivery after building, source the workspace and run
+`python3 cloudini_bundle/test/smoke.py --composed --fixed32 --selected`
+on an isolated ROS domain.
+
 ## Lazy shared views
 
 Enable `-p resolution:=0.001 -p residual_mode:=signed` on the encoder for
