@@ -49,23 +49,24 @@ still defaults to metric PointCloud2.
 | --- | --- | --- |
 | auto (default) | 2, 3 or 4 | Existing lossless, XOR grid or predictive signed grid behavior |
 | float | 2 | Original FLOAT32 coordinates, zero resolution and origin |
+| predictive | 4 | Native INT32 columns with adaptive geometry prediction and variable-length residuals |
 | fixed32 | 5 | Signed 24-bit cells in four bytes per axis |
 | packed24 | 6 | Same cells in three bytes per axis |
 
 ```bash
 ros2 run cloudini_bundle bundle_node --ros-args \
   -p topics:="[/livox/lidar, /lidar/points_ground, /lidar/points_obstacle]" \
-  -p storage_mode:=packed24 -p resolution:=0.001 -p origin:="[0.0, 0.0, 0.0]"
+  -p storage_mode:=predictive -p resolution:=0.001 -p origin:="[0.0, 0.0, 0.0]"
 ros2 bag record /cloudini/bundle
 ```
 
 Run the recorder in a second terminal. For the launch file, pass
-`storage_mode:=fixed32 resolution:=0.001` or use `packed24`. In C++ pass
-`Storage::Fixed32` or `Storage::Packed24` as the final argument to `pack`.
+`storage_mode:=predictive resolution:=0.001`. In C++ pass
+`Storage::Predictive`, `Storage::Fixed32` or `Storage::Packed24` as the final argument to `pack`.
 Upgrade readers before recording v5/v6, including Foxglove extension 1.7.0
 or newer. These new formats do not change the ROS message definitions.
 
-Both fixed modes require a positive metric resolution. The encoder computes
+Predictive, fixed32 and packed24 require a positive metric resolution. The encoder computes
 `round((x-origin)/resolution)` once per axis directly into three INT32
 columns. At 1 mm spacing the grid rounding error is at most 0.5 mm per
 axis before float reconstruction. Nonfinite or out-of-range XYZ, unsupported
@@ -73,7 +74,15 @@ layouts or conflicting residual settings reject the group. Use little-endian
 packed rows with leading scalar FLOAT32 XYZ at offsets 0, 4, 8 and at
 most 256 bytes per point. Original attributes stay in the source records.
 
-Independent entries use Zstd over byte planes. XYZ planes come first, axis
+In predictive mode the encoder feeds the integer columns directly into
+Cloudini's V6 geometry predictor inside a **v4 bundle**. It retains lag
+detection, zero masking, per-chunk predictor selection and attribute coding.
+Layouts outside the V6 field profile use the v4 interleaved INT32 Zstd
+fallback. Derived entries use v4 references and signed corrections. Existing
+v4 readers work unchanged. To compare against the original v4 encoder, use
+`storage_mode:=auto residual_mode:=signed` with the same positive resolution.
+
+In fixed32 and packed24 modes independent entries use Zstd over byte planes. XYZ planes come first, axis
 by axis, least significant byte first, followed by one plane per original
 attribute or padding byte. The layout describes the original PointCloud2.
 Delta entries use the v4 reference format, signed ZigZag XYZ corrections and
@@ -90,7 +99,10 @@ v4 or fixed32 can produce smaller final messages. Compare serialized bytes
 and median thread CPU time per group with the recording fixtures using
 `build/cloudini_bundle/storage_benchmark --six /tmp/six/*.cdr` or
 `--obb /tmp/labels/*.cdr`. This measures encoding only, excluding ROS
-serialization, disk I/O and bag container overhead.
+serialization, disk I/O and bag container overhead. The benchmark compares
+all three decoder outputs with original v4, checks the compressed base
+entries and reports how many complete bundles match. It rotates five
+modes over ten timed passes after one warmup at 1 mm and zero origin.
 
 ## ROS 2 composition
 

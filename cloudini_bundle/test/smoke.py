@@ -33,7 +33,7 @@ def run(stack):
     storage = next((a.split("=")[1] for a in sys.argv if a.startswith("--storage=")), "auto")
     selected = "--selected" in sys.argv
     wanted = [1, 4] if selected else list(range(5))
-    lossy = storage in ("fixed32", "packed24") or fixed or "--lossy" in sys.argv
+    lossy = storage in ("fixed32", "packed24", "predictive") or fixed or "--lossy" in sys.argv
     rclpy.init(args=[])
     stack.callback(rclpy.shutdown)
     node = rclpy.create_node("bundle_test")
@@ -128,7 +128,7 @@ def run(stack):
     independent = Entry.ZSTD if storage in ("fixed32", "packed24") else Entry.CLOUDINI
     assert [e.mode for e in bundles[0].entries] == [independent, Entry.DELTA, Entry.DELTA, independent, Entry.DELTA]
     assert bundles[0].entries[4].payload[0] == 3
-    assert bundles[0].version == {"fixed32": 5, "packed24": 6}.get(storage, 4 if fixed else 3 if lossy else 2)
+    assert bundles[0].version == {"fixed32": 5, "packed24": 6, "predictive": 4}.get(storage, 4 if fixed else 3 if lossy else 2)
     scan.header.stamp.sec = expected.header.stamp.sec = 2
     pubs[1].publish(scan)
     wait_for(node, lambda: len(bundles) == 2 and len(received[1]) == 2)

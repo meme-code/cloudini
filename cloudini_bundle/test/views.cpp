@@ -58,6 +58,16 @@ int main() {
   std::vector<std::string> names = {"/base", "/subset", "/reverse", "/changed", "/other"};
   Clouds inputs = {base, subset, reverse, changed, base};
   auto packet = std::make_shared<Bundle>(pack(names, inputs, {0, 4}, .125, {1., 2., 3.}, true));
+  // Two chunks, including masked zeros and an unaligned timestamp column.
+  for (auto origin : {Origin{}, Origin{1., 2., 3.}}) {
+    auto expected = pack(names, inputs, {0, 4}, .125, origin, true);
+    auto native = std::make_shared<Bundle>(pack(names, inputs, {0, 4}, .125, origin, false, Storage::Predictive));
+    check(native->version == 4 && native->entries[0] == expected.entries[0]);
+    check(unpack(*native) == unpack(expected));
+    auto frame = decodeShared(native);
+    check(&frame.view("/base").columns() == &frame.view("/subset").columns());
+    check(frame.materialize("/reverse", frame.view("/reverse")) == *reverse);
+  }
   auto lazy = decodeShared(packet);
   check(lazy.decodedCount() == 0);
   auto view = lazy.view("/subset");
@@ -95,6 +105,7 @@ int main() {
   empty->width = empty->row_step = 0;
   empty->data.clear();
   auto raw = std::make_shared<Bundle>(pack({"/array", "/empty"}, {opaque, empty}, {0}, .125, {}, true));
+  check(pack({"/array", "/empty"}, {opaque, empty}, {0}, .125, {}, false, Storage::Predictive) == *raw);
   auto bytes = decodeShared(raw);
   check(bytes.materialize("/array", bytes.view("/array")) == *opaque);
   check(bytes.view("/empty").grid().resolution == .125);

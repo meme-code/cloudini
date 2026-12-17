@@ -123,10 +123,12 @@ class BundleNode : public rclcpp::Node {
         storage_ = Storage::Fixed32;
       } else if (storage == "packed24") {
         storage_ = Storage::Packed24;
+      } else if (storage == "predictive") {
+        storage_ = Storage::Predictive;
       } else if (storage != "auto") {
-        throw std::invalid_argument("Expected auto, float, fixed32 or packed24 storage_mode");
+        throw std::invalid_argument("Expected auto, float, fixed32, packed24 or predictive storage_mode");
       }
-      bool fixed = storage_ == Storage::Fixed32 || storage_ == Storage::Packed24;
+      bool fixed = storage_ == Storage::Fixed32 || storage_ == Storage::Packed24 || storage_ == Storage::Predictive;
       auto residual = declare_parameter<std::string>("residual_mode", fixed ? "signed" : "xor");
       if (residual != "xor" && residual != "signed") {
         throw std::runtime_error("Expected xor or signed");

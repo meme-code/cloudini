@@ -54,7 +54,8 @@ size_t V6StageBufferSize(const EncodingInfo& info, size_t points_per_chunk);
 void EncodeV6Stage1(
     const EncodingInfo& info, V6EncoderState& state, ConstBufferView cloud_data, size_t points_count,
     size_t points_per_chunk, const std::function<BufferView()>& get_stage_buffer,
-    const std::function<void(size_t serialized_size, std::span<const size_t> section_starts)>& write_stage1_chunk);
+    const std::function<void(size_t serialized_size, std::span<const size_t> section_starts)>& write_stage1_chunk,
+    const PointcloudEncoder::GridAxes* axes = nullptr);
 
 void BuildV6Decoders(
     const EncodingInfo& info, std::vector<std::unique_ptr<FieldDecoder>>& decoders, size_t& min_encoded_point_bytes);

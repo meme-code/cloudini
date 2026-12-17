@@ -16,10 +16,12 @@
 
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -200,6 +202,11 @@ class PointcloudEncoder {
   // Optionally, you can decide to write the header or not, in case you did that already before.
   size_t encode(ConstBufferView cloud_data, BufferView& output, bool write_header);
 
+  // Headerless V6 for shared LiDAR. XYZ are prequantized signed 24-bit
+  // cells. Only attributes after XYZ are read from the original records.
+  using GridAxes = std::array<std::span<const int32_t>, 3>;
+  size_t encodeGrid(ConstBufferView records, const GridAxes& axes, BufferView& output);
+
   const EncodingInfo& getEncodingInfo() const {
     return info_;
   }
@@ -215,6 +222,7 @@ class PointcloudEncoder {
   ~PointcloudEncoder();
 
  private:
+  size_t encodeImpl(ConstBufferView records, BufferView& output, bool write_header, const GridAxes* axes);
   void compressionWorker();
   void waitForCompressionComplete();
 

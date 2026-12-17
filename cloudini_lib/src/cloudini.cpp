@@ -801,6 +801,30 @@ size_t PointcloudEncoder::encode(ConstBufferView cloud_data, std::vector<uint8_t
 }
 
 size_t PointcloudEncoder::encode(ConstBufferView cloud_data, BufferView& output, bool write_header) {
+  return encodeImpl(cloud_data, output, write_header, nullptr);
+}
+
+size_t PointcloudEncoder::encodeGrid(ConstBufferView records, const GridAxes& axes, BufferView& output) {
+  if (!detail::UsesV6Codec(info_) || info_.point_step < 12 ||
+      uint64_t(info_.width) * info_.height != records.size() / info_.point_step) {
+    throw std::invalid_argument("Expected V6 grid records");
+  }
+  for (size_t a = 0; a < 3; ++a) {
+    if (info_.fields[a].resolution != 1.f || info_.fields[a].offset != 4 * a ||
+        axes[a].size() != records.size() / info_.point_step) {
+      throw std::invalid_argument("Invalid grid axis");
+    }
+  }
+  for (size_t i = 3; i < info_.fields.size(); ++i) {
+    if (info_.fields[i].offset < 12 || info_.fields[i].resolution) {
+      throw std::invalid_argument("Grid attributes must be lossless and follow XYZ");
+    }
+  }
+  return encodeImpl(records, output, false, &axes);
+}
+
+size_t PointcloudEncoder::encodeImpl(
+    ConstBufferView cloud_data, BufferView& output, bool write_header, const GridAxes* axes) {
   if (info_.point_step == 0) {
     throw std::runtime_error("point_step cannot be 0");
   }
@@ -886,7 +910,7 @@ size_t PointcloudEncoder::encode(ConstBufferView cloud_data, BufferView& output,
       v6_state_ = std::make_unique<detail::V6EncoderState>();
     }
     detail::EncodeV6Stage1(
-        info_, *v6_state_, cloud_data, points_count, detail::kPointsPerChunk, get_stage_buffer, write_stage1_chunk);
+        info_, *v6_state_, cloud_data, points_count, detail::kPointsPerChunk, get_stage_buffer, write_stage1_chunk, axes);
   } else if (v5) {
     detail::EncodeV5Stage1(
         info_, cloud_data, points_count, detail::kPointsPerChunk, get_stage_buffer, write_stage1_chunk);

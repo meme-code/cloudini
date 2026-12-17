@@ -1175,13 +1175,14 @@ class V6CloudEncoder {
   // Appends the stage-1 sections of chunk `chunk_index` (n points) to `out`, calling mark_section() before
   // each one.
   void encodeChunk(
-      const uint8_t* points, size_t n, size_t chunk_index, BufferView& out, const std::function<void()>& mark_section) {
+      const uint8_t* points, size_t n, size_t chunk_index, BufferView& out, const std::function<void()>& mark_section,
+      const PointcloudEncoder::GridAxes* axes, size_t first) {
     ChunkChoice& choice = state_.chunks[chunk_index];
-    if (choice.predictor == ChunkChoice::kNotProbed) {
+    if (!axes && choice.predictor == ChunkChoice::kNotProbed) {
       probeChunk(points, n, choice);
     }
     V6Streams& streams = state_.scratch->streams;
-    const V6GeometryHeader header = codeGeometry(points, n, choice);
+    const V6GeometryHeader header = axes ? codeGrid(*axes, first, n) : codeGeometry(points, n, choice);
     appendV6GeometryHeader(header, out);
     for (size_t axis = 0; axis < kV6GeometryFields; ++axis) {
       mark_section();
@@ -1221,6 +1222,71 @@ class V6CloudEncoder {
       return V6Predictor::Previous;
     }
     return predictor;
+  }
+
+  // Probe with the existing V6 cost model. For the actual residuals the
+  // INT32 columns are already the predictor history, except at masked zeros.
+  V6GeometryHeader codeGrid(const PointcloudEncoder::GridAxes& axes, size_t first, size_t n) {
+    auto& scratch = *state_.scratch;
+    auto& probe = scratch.chunk;
+    probe.points = std::min(n, state_.lag ? kV6ProbePoints : kV6LagDetectPoints);
+    probe.quantized.resize(3 * probe.points);
+    probe.nan.assign(3 * probe.points, 0);
+    probe.valid.resize(n);
+    std::array<const int32_t*, 3> xyz;
+    for (size_t a = 0; a < 3; ++a) {
+      xyz[a] = axes[a].data() + first;
+      std::copy_n(xyz[a], probe.points, probe.quantized.data() + a * probe.points);
+    }
+    bool masked = false;
+    for (size_t i = 0; i < n; ++i) {
+      auto x = xyz[0][i], y = xyz[1][i], z = xyz[2][i];
+      if (((uint32_t(x) + 8388608u) | (uint32_t(y) + 8388608u) | (uint32_t(z) + 8388608u)) >= 16777216u) {
+        throw std::range_error("Grid cell exceeds signed 24-bit range");
+      }
+      probe.valid[i] = (x | y | z) != 0;
+      masked |= !probe.valid[i];
+    }
+    probe.mask = masked ? V6MaskKind::Zero : V6MaskKind::None;
+    if (!state_.lag) {
+      state_.lag = detectV6Lag(probe);
+    }
+    auto& streams = scratch.streams;
+    V6GeometryHeader header;
+    header.mode = V6GeometryMode::Predicted;
+    header.lag = *state_.lag;
+    header.predictor = chooseV6Predictor(probe, header.lag, streams);
+    header.mask = probe.mask;
+    auto& bits = scratch.mask_bits;
+    bits.assign(masked ? (n + 7) / 8 : 0, 0);
+    if (masked) {
+      streams.q32.ensure(n);
+      for (size_t i = 0; i < n; ++i) {
+        bits[i / 8] |= uint8_t(probe.valid[i] << (i % 8));
+      }
+    }
+    withV6Predictor(header.predictor, [&](auto tag) {
+      for (size_t a = 0; a < 3; ++a) {
+        streams.data[a].ensure(n * kMaxVarintBytes);
+        auto* cursor = streams.data[a].data();
+        auto* history = masked ? streams.q32.data() : xyz[a];
+        for (size_t i = 0; i < n; ++i) {
+          if (masked) {
+            if (!probe.valid[i]) {
+              streams.q32.data()[i] = i ? history[i - 1] : 0;
+              continue;
+            }
+            streams.q32.data()[i] = xyz[a][i];
+          }
+          auto pred = v6Predict<decltype(tag)::value>(history, i, header.lag);
+          cursor += encodeVarint64(xyz[a][i] - pred, cursor);
+        }
+        streams.size[a] = cursor - streams.data[a].data();
+      }
+    });
+    header.valid_bits = bits;
+    header.stream_bytes = {streams.size[0], streams.size[1]};
+    return header;
   }
 
   // Codes the geometry of the chunk into the scratch streams: in one pass (the steady state), or in two
@@ -1296,7 +1362,8 @@ class V6CloudEncoder {
 void EncodeV6Stage1(
     const EncodingInfo& info, V6EncoderState& state, ConstBufferView cloud_data, size_t points_count,
     size_t points_per_chunk, const std::function<BufferView()>& get_stage_buffer,
-    const std::function<void(size_t serialized_size, std::span<const size_t> section_starts)>& write_stage1_chunk) {
+    const std::function<void(size_t serialized_size, std::span<const size_t> section_starts)>& write_stage1_chunk,
+    const PointcloudEncoder::GridAxes* axes) {
   V6CloudEncoder encoder(info, state, points_count, points_per_chunk);
   std::vector<size_t>& section_starts = encoder.sectionStarts();
   size_t chunk_index = 0;
@@ -1307,7 +1374,7 @@ void EncodeV6Stage1(
     section_starts.clear();
     // stage 2 starts a new ZSTD block at each section
     auto mark_section = [&] { section_starts.push_back(stage_buffer.size() - out.size()); };
-    encoder.encodeChunk(cloud_data.data() + first * info.point_step, n, chunk_index, out, mark_section);
+    encoder.encodeChunk(cloud_data.data() + first * info.point_step, n, chunk_index, out, mark_section, axes, first);
     write_stage1_chunk(stage_buffer.size() - out.size(), section_starts);
   }
 }

@@ -53,6 +53,9 @@ int main() {
     a->data.insert(a->data.end(), record, record + 20);
   }
   auto wire = pack({"/a", "/b"}, {a, a}, {0}, .25, origin, true);
+  auto predictive = pack({"/a", "/b"}, {a, a}, {0}, .25, origin, false, Storage::Predictive);
+  require(predictive.entries[0] == wire.entries[0] && unpack(predictive) == unpack(wire));
+  rejects([&] { pack({"/a"}, {a}, {0}, .000001, origin, false, Storage::Predictive); });
   require(wire.version == 4 && wire.entries[1].mode == msg::Entry::DELTA);
   require(unpack(wire) == std::vector<Cloud>{*a, *a});
   for (auto mode : {Output::Fixed32, Output::Packed24}) {

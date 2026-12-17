@@ -136,23 +136,32 @@ Entry metadata(const std::string& topic, const Cloud& c) {
   return e;
 }
 
-Entry independent(const std::string& topic, const Cloud& c, bool grid, bool native) {
-  auto e = metadata(topic, c);
+void encodeIndependent(Entry& e, const Cloud& c, bool grid, bool native, const Axes* axes = nullptr) {
   if (auto info = profile(c, grid)) {
     e.mode = Entry::CLOUDINI;
     Cloudini::PointcloudEncoder encoder(*info);
     e.payload.resize(Cloudini::MaxCompressedSize(*info, sizeOf(c) / c.point_step, false));
     Cloudini::BufferView out(e.payload.data(), e.payload.size());
-    e.payload.resize(encoder.encode({c.data.data(), c.data.size()}, out, false));
+    Cloudini::ConstBufferView records(c.data.data(), c.data.size());
+    if (axes) {
+      e.payload.resize(encoder.encodeGrid(records, {(*axes)[0], (*axes)[1], (*axes)[2]}, out));
+    } else {
+      e.payload.resize(encoder.encode(records, out, false));
+    }
   } else {
     e.mode = Entry::ZSTD;
     if (native && grid) {
       Bytes bytes = c.data;
       for (size_t p = 0; p < bytes.size(); p += c.point_step) {
         for (size_t a = p; a < p + 12; a += 4) {
-          float f;
-          std::memcpy(&f, &bytes[a], 4);
-          int32_t q = f;
+          int32_t q;
+          if (axes) {
+            q = (*axes)[(a - p) / 4][p / c.point_step];
+          } else {
+            float f;
+            std::memcpy(&f, &bytes[a], 4);
+            q = int32_t(f);
+          }
           std::memcpy(&bytes[a], &q, 4);
         }
       }
@@ -161,7 +170,6 @@ Entry independent(const std::string& topic, const Cloud& c, bool grid, bool nati
       e.payload = compress(c.data);
     }
   }
-  return e;
 }
 
 // Match by the bit patterns of XYZ. Duplicate keys are safe because the
@@ -752,7 +760,8 @@ void restoreDelta(
 msg::Bundle pack(
     const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases, double resolution,
     Origin origin, bool arithmetic, Storage storage) {
-  const bool fixed = storage == Storage::Fixed32 || storage == Storage::Packed24;
+  const bool predictive = storage == Storage::Predictive;
+  const bool fixed = predictive || storage == Storage::Fixed32 || storage == Storage::Packed24;
   if (storage == Storage::Float && (resolution != 0 || origin != Origin{})) {
     throw std::invalid_argument("float storage requires lossless settings");
   }
@@ -780,7 +789,7 @@ msg::Bundle pack(
   }
   msg::Bundle bundle;
   bundle.version = resolution > 0 ? (arithmetic ? 4 : 3) : 2;
-  if (fixed) {
+  if (fixed && !predictive) {
     bundle.version = storage == Storage::Packed24 ? 6 : 5;
   }
   Cloud::ConstSharedPtr parent;
@@ -809,7 +818,7 @@ msg::Bundle pack(
       auto& axes = is_base ? baseCells : local;
       axes = quantizeColumns(*cloud, resolution, origin);
       columns.emplace(Native{axes, storage == Storage::Packed24 ? 3u : 4u});
-      grid = true;
+      grid = !predictive || !cloud->data.empty();
     } else if (resolution > 0 && gridLayout(*cloud)) {
       auto copy = std::make_shared<Cloud>(*cloud);
       if (quantize(*copy, resolution, origin, arithmetic)) {
@@ -817,9 +826,11 @@ msg::Bundle pack(
         cloud = std::move(copy);
       }
     }
-    auto entry = fixed ? metadata(topics[i], *cloud) : independent(topics[i], *cloud, grid, arithmetic);
+    auto entry = metadata(topics[i], *cloud);
     bool exact = fixed && index && index->trySubset(entry, *cloud, *columns);
-    if (fixed && !exact) {
+    if (!exact && (!fixed || predictive)) {
+      encodeIndependent(entry, *cloud, grid, arithmetic, predictive ? &columns->cells : nullptr);
+    } else if (!exact) {
       entry.mode = Entry::ZSTD;
       entry.payload = compress(columns->planes(*cloud));
     }

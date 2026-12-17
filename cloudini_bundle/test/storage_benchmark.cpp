@@ -28,13 +28,21 @@ int main(int argc, char** argv) {
     }
     points += size_t(f[0]->width) * f[0]->height;
   }
-  const std::array modes = {Storage::Float, Storage::Auto, Storage::Fixed32, Storage::Packed24};
+  const std::array modes = {Storage::Float, Storage::Auto, Storage::Fixed32, Storage::Packed24, Storage::Predictive};
+  constexpr size_t N = modes.size();
   auto encode = [&](const Clouds& f, size_t k) { return pack(names, f, bases, k ? .001 : 0, {}, k == 1, modes[k]); };
-  size_t bytes[4]{}, deltas[4]{};
+  size_t bytes[N]{}, deltas[N]{}, identical = 0;
   for (auto& f : frames) {
     auto reference = encode(f, 1);
-    for (size_t k = 0; k < 4; k++) {
+    for (size_t k = 0; k < N; k++) {
       auto packet = encode(f, k);
+      if (modes[k] == Storage::Predictive) {
+        check(packet.version == 4);
+        identical += packet == reference;
+        for (auto i : bases) {
+          check(packet.entries[i] == reference.entries[i]);
+        }
+      }
       bytes[k] += wire(packet);
       for (auto& e : packet.entries) {
         deltas[k] += e.mode == msg::Entry::DELTA;
@@ -51,11 +59,13 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::vector<double> samples[4];
+  std::cout << "Identical v4 bundles " << identical << "/" << frames.size() << std::endl;
+  std::vector<double> samples[N];
   size_t checksum = 0;
-  for (size_t r = 0; r < 8; r++) {
-    for (size_t j = 0; j < 4; j++) {
-      size_t k = (r + j) % 4;
+  // Warm up once and rotate every mode through each position twice.
+  for (size_t r = 0; r <= 2 * N; r++) {
+    for (size_t j = 0; j < N; j++) {
+      size_t k = (r + j) % N;
       double start = cpu();
       for (auto& f : frames) {
         auto packet = encode(f, k);
@@ -68,10 +78,11 @@ int main(int argc, char** argv) {
   }
   std::cout << argv[1] << " groups " << frames.size() << " sensor points " << points << " checksum " << checksum
             << std::endl;
-  for (size_t k = 0; k < 4; k++) {
+  for (size_t k = 0; k < N; k++) {
     auto& t = samples[k];
     std::sort(t.begin(), t.end());
-    std::cout << std::array{"float", "v4", "fixed32", "packed24"}[k] << " CDR " << bytes[k] << " bytes/point "
-              << double(bytes[k]) / points << " ms/group " << t[3] << " deltas " << deltas[k] << std::endl;
+    std::cout << std::array{"float", "v4", "fixed32", "packed24", "predictive"}[k] << " CDR " << bytes[k]
+              << " bytes/point " << double(bytes[k]) / points << " ms/group " << (t[N - 1] + t[N]) * 0.5 << " deltas "
+              << deltas[k] << std::endl;
   }
 }
