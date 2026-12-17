@@ -18,7 +18,7 @@ struct Grid {
 };
 // Encoder storage on the wire, independent of the decoder output format.
 enum class Storage { Auto, Float, Fixed32, Packed24, Predictive };
-enum class GeometryCodec { Default, Raw, Predictive, Adaptive };
+enum class GeometryCodec { Default, Raw, Predictive, Adaptive, FastRaw };
 enum class Output { PointCloud2, Fixed32, Packed24 };
 struct Options {
   Output mode = Output::PointCloud2;

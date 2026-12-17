@@ -1,6 +1,9 @@
 #include "codec.hpp"
 
 #include <zstd.h>
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -8,6 +11,7 @@
 #include <cloudini_lib/cloudini.hpp>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -28,9 +32,16 @@ size_t sizeOf(const Cloud& c) {
   return size;
 }
 
-Bytes compress(const Bytes& src) {
+// Negative Zstd levels increase the match search stride without changing the wire format.
+constexpr int fastLevel = -512;
+Bytes compress(const Bytes& src, int level = 1) {
   Bytes dst(ZSTD_compressBound(src.size()));
-  auto n = ZSTD_compress(dst.data(), dst.size(), src.data(), src.size(), 1);
+  // Reuse the workspace across entries on this encoder thread.
+  thread_local std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(), ZSTD_freeCCtx);
+  if (!context) {
+    throw std::bad_alloc();
+  }
+  auto n = ZSTD_compressCCtx(context.get(), dst.data(), dst.size(), src.data(), src.size(), level);
   if (ZSTD_isError(n)) {
     throw std::runtime_error(ZSTD_getErrorName(n));
   }
@@ -366,6 +377,52 @@ void arithmeticResidual(
   }
 }
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+// A float32 times 1000 is exactly representable in double. The relative
+// error of the binary64 literal .001 is below half an ulp of the quotient
+// at exact half-cells. Other float32 inputs are much farther from a tie.
+void millimetres(const Cloud& c, Axes& cells) {
+  const auto* p = c.data.data();
+  uint64x2_t valid = vdupq_n_u64(UINT64_MAX);
+  for (size_t i = 0; i < cells[0].size(); ++i, p += c.point_step) {
+    float32x2_t xy;
+    float z;
+    std::memcpy(&xy, p, 8);
+    std::memcpy(&z, p + 8, 4);
+    auto q = vrndaq_f64(vmulq_n_f64(vcvt_f64_f32(xy), 1000.));
+    auto r = std::round(double(z) * 1000.);
+    valid = vandq_u64(valid, vandq_u64(vcgeq_f64(q, vdupq_n_f64(-8388608.)), vcleq_f64(q, vdupq_n_f64(8388607.))));
+    if (!(r >= -8388608. && r <= 8388607.)) {
+      throw std::range_error("Coordinate outside signed 24-bit grid");
+    }
+    auto v = vcvtq_s64_f64(q);
+    cells[0][i] = vgetq_lane_s64(v, 0);
+    cells[1][i] = vgetq_lane_s64(v, 1);
+    cells[2][i] = int32_t(r);
+  }
+  if (vminvq_u32(vreinterpretq_u32_u64(valid)) != UINT32_MAX) {
+    throw std::range_error("Coordinate outside signed 24-bit grid");
+  }
+}
+
+// Transpose eight packed records into eight byte planes.
+void transpose8(const uint8_t* src, size_t step, uint8_t* out, size_t n) {
+  uint8x8x2_t pairs[4];
+  for (size_t i = 0; i < 4; ++i) {
+    pairs[i] = vzip_u8(vld1_u8(src + 2 * i * step), vld1_u8(src + (2 * i + 1) * step));
+  }
+  for (size_t i = 0; i < 2; ++i) {
+    auto a = vzip_u16(vreinterpret_u16_u8(pairs[0].val[i]), vreinterpret_u16_u8(pairs[1].val[i]));
+    auto b = vzip_u16(vreinterpret_u16_u8(pairs[2].val[i]), vreinterpret_u16_u8(pairs[3].val[i]));
+    for (size_t j = 0; j < 2; ++j) {
+      auto cols = vzip_u32(vreinterpret_u32_u16(a.val[j]), vreinterpret_u32_u16(b.val[j]));
+      vst1_u8(out + (4 * i + 2 * j) * n, vreinterpret_u8_u32(cols.val[0]));
+      vst1_u8(out + (4 * i + 2 * j + 1) * n, vreinterpret_u8_u32(cols.val[1]));
+    }
+  }
+}
+#endif
+
 // Native encoder. Keep attributes in the caller's immutable record buffer.
 // Geometry is quantized once and stays in integer columns through matching.
 Axes quantizeColumns(const Cloud& c, double resolution, const Origin& origin) {
@@ -389,6 +446,12 @@ Axes quantizeColumns(const Cloud& c, double resolution, const Origin& origin) {
   for (auto& col : cells) {
     col.resize(count);
   }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  if (resolution == .001 && origin == Origin{}) {
+    millimetres(c, cells);
+    return cells;
+  }
+#endif
   for (size_t i = 0; i < count; ++i) {
     for (size_t a = 0; a < 3; ++a) {
       float x;
@@ -414,15 +477,27 @@ struct Native {
   // Each byte position is a contiguous plane, least significant first.
   Bytes planes(
       const Cloud& c, const Native* parent = nullptr, const Cloud* base = nullptr, const Refs* refs = nullptr,
-      const std::optional<Transform>& matrix = {}) const {
+      const std::optional<Transform>& matrix = {}, std::span<const uint8_t> matchedMask = {}) const {
     size_t n = cells[0].size();
     if (!n) {
       return {};
     }
-    Bytes data(n * (c.point_step - 12 + 3 * width));
+    Bytes data(matchedMask.size() + n * (c.point_step - 12 + 3 * width));
+    std::copy(matchedMask.begin(), matchedMask.end(), data.begin());
     for (size_t a = 0; a < 3; ++a) {
-      auto* out = data.data() + a * width * n;
-      for (size_t i = 0; i < n; ++i) {
+      auto* out = data.data() + matchedMask.size() + a * width * n;
+      size_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+      if (!parent) {
+        for (; i + 16 <= n; i += 16) {
+          auto bytes = vld4q_u8(reinterpret_cast<const uint8_t*>(cells[a].data() + i));
+          for (size_t b = 0; b < width; ++b) {
+            vst1q_u8(out + b * n + i, bytes.val[b]);
+          }
+        }
+      }
+#endif
+      for (; i < n; ++i) {
         int32_t x = cells[a][i];
         uint32_t u = uint32_t(x);
         if (parent) {
@@ -453,9 +528,24 @@ struct Native {
         }
       }
     }
+    // The buffer is zero initialized, including unchanged attribute residuals.
+    if (!matchedMask.empty()) {
+      return data;
+    }
+    size_t start = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    if (!base && c.point_step == 26) {
+      for (; start + 8 <= n; start += 8) {
+        // Two overlapping tiles cover the 14 attribute bytes without overread.
+        for (size_t b : {0, 6}) {
+          transpose8(c.data.data() + start * 26 + 12 + b, 26, data.data() + (3 * width + b) * n + start, n);
+        }
+      }
+    }
+#endif
     for (size_t b = 12; b < c.point_step; ++b) {
       auto* out = data.data() + (3 * width + b - 12) * n;
-      for (size_t i = 0; i < n; ++i) {
+      for (size_t i = start; i < n; ++i) {
         uint8_t v = c.data[i * c.point_step + b];
         if (base && b < base->point_step && (*refs)[i]) {
           v ^= base->data[size_t((*refs)[i] - 1) * base->point_step + b];
@@ -484,6 +574,24 @@ void encodeGeometry(Entry& e, const Cloud& c, const Native* columns, GeometryCod
     e.mode = Entry::ZSTD;
     e.payload = std::move(raw);
   }
+}
+
+void storeDelta(
+    Entry& entry, uint32_t index, uint8_t flags, const std::optional<Transform>& matrix, const Bytes& compressed) {
+  size_t header = prefix + (matrix ? sizeof(Transform) : 0);
+  if (!entry.payload.empty() && header + compressed.size() >= entry.payload.size()) {
+    return;
+  }
+  entry.mode = Entry::DELTA;
+  entry.payload.resize(header + compressed.size());
+  for (size_t i = 0; i < 4; ++i) {
+    entry.payload[i] = uint8_t(index >> (8 * i));
+  }
+  entry.payload[4] = flags;
+  if (matrix) {
+    std::memcpy(entry.payload.data() + prefix, matrix->data(), sizeof(Transform));
+  }
+  std::copy(compressed.begin(), compressed.end(), entry.payload.begin() + header);
 }
 
 void candidate(
@@ -522,20 +630,7 @@ void candidate(
     flags |= affine;
   }
   auto compressed = compress(block);
-  size_t header = prefix + (matrix ? sizeof(Transform) : 0);
-  if (header + compressed.size() >= entry.payload.size()) {
-    return;
-  }
-  entry.mode = Entry::DELTA;
-  entry.payload.resize(header + compressed.size());
-  for (size_t i = 0; i < 4; ++i) {
-    entry.payload[i] = uint8_t(index >> (8 * i));
-  }
-  entry.payload[4] = flags;
-  if (matrix) {
-    std::memcpy(entry.payload.data() + prefix, matrix->data(), sizeof(Transform));
-  }
-  std::copy(compressed.begin(), compressed.end(), entry.payload.begin() + header);
+  storeDelta(entry, index, flags, matrix, compressed);
 }
 
 struct Index {
@@ -590,6 +685,60 @@ struct Index {
   }
 
   Index(const Cloud& c, uint32_t i, const Native* source) : base(c), index(i), parent(source), geometry(c), firing(c) {}
+  // Match complete records before quantizing same-frame subsets. For a
+  // transformed child, prove every attribute byte matches (including padding
+  // and intensity). An ambiguous firing is safe because XYZ is corrected.
+  bool orderedChild(Entry& entry, const Cloud& c, double resolution, const Origin& origin, size_t width) const {
+    if (!gridLayout(c) || c.point_step != base.point_step || c.header.stamp != base.header.stamp ||
+        c.data.size() > base.data.size()) {
+      return false;
+    }
+    const bool same = c.header.frame_id == base.header.frame_id;
+    if (!same && (!firing.timestamp || Firing(c).timestamp != firing.timestamp)) {
+      return false;
+    }
+    const size_t step = c.point_step, n = c.data.size() / step, total = base.data.size() / step;
+    const size_t offset = same ? 0 : 12;
+    // Tiny children cost less to encode independently than to scan the parent.
+    if (n < 32) {
+      return false;
+    }
+    Bytes mask((total + 7) / 8);
+    Refs refs(same ? 0 : n);
+    size_t j = 0;
+    for (size_t i = 0; i < n; ++i) {
+      const auto* point = c.data.data() + i * step + offset;
+      for (;; ++j) {
+        if (total - j < n - i) {
+          return false;
+        }
+        const auto* source = base.data.data() + j * step + offset;
+        // Constant lengths let the compiler inline both Livox comparisons.
+        if (step == 26 ? (same ? !std::memcmp(source, point, 26) : !std::memcmp(source, point, 14))
+                       : !std::memcmp(source, point, step - offset)) {
+          break;
+        }
+      }
+      mask[j / 8] |= uint8_t(1u << (j % 8));
+      ++j;
+      if (!same) {
+        refs[i] = j;
+      }
+    }
+    if (same) {
+      storeDelta(entry, index, bitmap, {}, compress(mask, fastLevel));
+    } else {
+      auto cells = quantizeColumns(c, resolution, origin);
+      Native native{cells, width};
+      // A sampled fit only changes prediction quality. Residuals are exact.
+      auto matrix = fit(
+          base, c, refs, geometry.offsets, Geometry(c).offsets, &parent->cells, &cells, std::max<size_t>(1, n / 256));
+      auto block = native.planes(c, parent, &base, &refs, matrix, mask);
+      storeDelta(entry, index, bitmap | residuals | (matrix ? affine : 0), matrix, compress(block, fastLevel));
+    }
+    return true;
+  }
+
   // Ordered subsets can be proven directly without building either hash
   // table, allocating residual planes or compressing the full child.
   bool trySubset(Entry& entry, const Cloud& child, const Native& native) const {
@@ -795,6 +944,10 @@ msg::Bundle pack(
   if (geometry == GeometryCodec::Default) {
     geometry = storage == Storage::Float ? GeometryCodec::Predictive : GeometryCodec::Raw;
   }
+  const bool fast = geometry == GeometryCodec::FastRaw;
+  if (fast && storage != Storage::Fixed32 && storage != Storage::Packed24) {
+    throw std::invalid_argument("fast_raw requires fixed32 or packed24");
+  }
   const bool predictive = storage == Storage::Predictive;
   const bool fixed = predictive || storage == Storage::Fixed32 || storage == Storage::Packed24;
   if (storage == Storage::Float && (resolution != 0 || origin != Origin{})) {
@@ -846,25 +999,32 @@ msg::Bundle pack(
     if (sizeOf(*cloud) != cloud->data.size()) {
       throw std::runtime_error("Invalid data length");
     }
-    bool grid = false;
+    auto entry = metadata(topics[i], *cloud);
+    const size_t width = storage == Storage::Packed24 ? 3 : 4;
+    bool exact = fast && index && index->orderedChild(entry, *cloud, resolution, origin, width);
+    bool grid = exact;
     Axes local;
     std::optional<Native> columns;
-    if (fixed) {
+    if (fixed && !exact) {
       auto& axes = is_base ? baseCells : local;
       axes = quantizeColumns(*cloud, resolution, origin);
-      columns.emplace(Native{axes, storage == Storage::Packed24 ? 3u : 4u});
+      columns.emplace(Native{axes, width});
       grid = !predictive || !cloud->data.empty();
-    } else if (resolution > 0 && gridLayout(*cloud)) {
+    } else if (!fixed && resolution > 0 && gridLayout(*cloud)) {
       auto copy = std::make_shared<Cloud>(*cloud);
       if (quantize(*copy, resolution, origin, arithmetic)) {
         grid = true;
         cloud = std::move(copy);
       }
     }
-    auto entry = metadata(topics[i], *cloud);
-    bool exact = fixed && index && index->trySubset(entry, *cloud, *columns);
+    if (!fast && fixed && index) {
+      exact = index->trySubset(entry, *cloud, *columns);
+    }
     if (!exact) {
-      if (storage == Storage::Auto || predictive) {
+      if (fast) {
+        entry.mode = Entry::ZSTD;
+        entry.payload = compress(columns->planes(*cloud), fastLevel);
+      } else if (storage == Storage::Auto || predictive) {
         encodeIndependent(entry, *cloud, grid, arithmetic, predictive ? &columns->cells : nullptr);
       } else {
         encodeGeometry(entry, *cloud, fixed ? &*columns : nullptr, geometry);
@@ -877,7 +1037,7 @@ msg::Bundle pack(
         baseColumns.emplace(*columns);
       }
       index.emplace(*parent, bundle.entries.size(), fixed ? &*baseColumns : nullptr);
-    } else if (!exact && index && parent_grid == grid) {
+    } else if (!fast && !exact && index && parent_grid == grid) {
       index->tryDelta(entry, *cloud, grid, grid && arithmetic, fixed ? &*columns : nullptr);
     }
     if (bundle.version >= 3) {

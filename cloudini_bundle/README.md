@@ -66,6 +66,16 @@ Fixed formats share the same signed 24-bit grid. Predictive base payloads
 are identical for both widths. Raw entries and cross-topic residuals retain
 the selected width.
 
+For ordered fixed-point scans, set `geometry_codec:=fast_raw` to trade larger
+bundles for lower encoder CPU. It uses Zstd level -512 with standard v5/v6
+raw planes. Same-frame subsets must match whole records in order. For other
+frames it matches all bytes after XYZ in order, samples the affine fit, and
+stores exact grid corrections. Small children (under 32 points) and failed
+matches use independent compression, so reordered clouds can cost much more
+bandwidth. The resolution, origin and decoder settings are unchanged.
+ARM64 builds additionally accelerate the zero-origin 1 mm grid and byte
+planes with NEON. Other resolutions and origins use the general quantizer.
+
 **Upgrade ROS readers and Foxglove (1.8.0+) before using predictive or
 adaptive v5/v6.** Older readers reject CLOUDINI entries inside v5/v6.
 For existing v4 readers, use `storage_mode:=predictive` instead.
@@ -398,6 +408,39 @@ ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=119 python3 src/cloudini/cloudini_bundle/test/smoke.py --lossy
 build/cloudini_bundle/roundtrip src/cloudini/cloudini_lib/samples/dds_message.bin
 ```
+
+To compare CPU time and serialized size on a six-topic Livox recording
+with one base, extract complete header stamps in the order raw, cropped,
+filtered, ground, obstacle and unknown. The benchmark checks decoded clouds
+for each output format before timing `pack()` with the thread CPU clock.
+
+```bash
+python3 src/cloudini/cloudini_bundle/test/extract.py --livox-six --limit 1000 scan.mcap /tmp/livox-six
+build/cloudini_bundle/storage_benchmark --livox-six /tmp/livox-six/*.cdr
+```
+
+### Offline MCAP compression
+
+For lower recording CPU, record the bundle without MCAP chunk compression
+and run `mcap compress input.mcap -o compressed.mcap` after recording.
+This preserves the live bundle bytes. Budget space for the larger source file.
+
+On 79 complete six-topic Livox scans (1 mm, zero origin), a local ARM64
+Linux VM on a Mac measured the following mean file sizes in decimal KB per
+scan. Each MCAP contained only `/cloudini/bundle`. The default CLI used
+1 MiB chunks. The last column used Python MCAP with Zstd level 19.
+
+| Encoder | Uncompressed chunks | Default CLI | Zstd 19, 16 MiB chunks |
+| --- | ---: | ---: | ---: |
+| fixed32/raw | 107.1 | 106.6 | 103.5 |
+| fixed32/fast_raw | 241.0 | 102.1 | 87.3 |
+
+Median encoder thread CPU per scan fell from 3.34 ms with `fixed32/raw`
+at `cc7ce29` to 0.38 ms with `fixed32/fast_raw` on that Mac. These timings
+exclude ROS delivery, serialization and file writing. Jetson performance
+has yet to be measured with this mode.
+
+### Smoke and roundtrip tests
 
 The smoke test starts local nodes and exercises two bases, an absent optional
 topic and a missing base. The sample command constructs a modified half-scan. To benchmark

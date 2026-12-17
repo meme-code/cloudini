@@ -14,7 +14,10 @@ int main(int argc, char** argv) {
                                     "/lidar/points_filtered", "/ground_segmentation/raw_points",
                                     "/lidar/points_ground",   "/lidar/points_obstacle"};
   std::vector<size_t> bases = {0, 3};
-  if (obb) {
+  if (std::string(argv[1]) == "--livox-six") {
+    names = {names[0], names[1], names[2], names[4], names[5], "/lidar/points_unknown"};
+    bases = {0};
+  } else if (obb) {
     names = {names[0], names[4], names[5], "/lidar/points_unknown"};
     bases = {0};
   }
@@ -45,7 +48,9 @@ int main(int argc, char** argv) {
       {"fixed32/adaptive", Storage::Fixed32, G::Adaptive},
       {"packed24/raw", Storage::Packed24, G::Raw},
       {"packed24/predictive", Storage::Packed24, G::Predictive},
-      {"packed24/adaptive", Storage::Packed24, G::Adaptive}};
+      {"packed24/adaptive", Storage::Packed24, G::Adaptive},
+      {"fixed32/fast_raw", Storage::Fixed32, G::FastRaw},
+      {"packed24/fast_raw", Storage::Packed24, G::FastRaw}};
   constexpr size_t N = std::size(modes);
   auto encode = [&](const Clouds& f, size_t k) {
     auto mode = modes[k];
@@ -81,7 +86,7 @@ int main(int argc, char** argv) {
         predicted[k] += e.mode == msg::Entry::CLOUDINI;
         if (mode.codec == G::Adaptive) {
           check(e.payload.size() == minimum[i]);
-        } else if (mode.codec != G::Default) {
+        } else if (mode.codec == G::Raw || mode.codec == G::Predictive) {
           minimum[i] = std::min(minimum[i], e.payload.size());
         }
       }

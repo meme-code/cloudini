@@ -13,10 +13,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bag", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--obb", action="store_true")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--obb", action="store_true")
+    layout.add_argument("--livox-six", action="store_true", help="Raw, cropped, filtered, ground, obstacle, unknown")
     parser.add_argument("--limit", type=int, default=50)
     args = parser.parse_args()
     topics = OBB if args.obb else SIX
+    if args.livox_six:
+        topics = SIX[:3] + OBB[1:]
     args.output.mkdir()
     pending = OrderedDict()
     count = 0

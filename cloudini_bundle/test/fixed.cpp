@@ -23,7 +23,69 @@ void rejects(F fn) {
   throw std::runtime_error("Expected invalid grid rejection");
 }
 
+static void fastRaw() {
+  auto base = std::make_shared<Cloud>();
+  base->height = 1;
+  base->width = 73;  // Include scalar tails after both NEON loops.
+  base->point_step = 26;
+  base->row_step = base->width * base->point_step;
+  base->data.resize(base->row_step);
+  for (auto name : {"x", "y", "z", "intensity", "timestamp"}) {
+    sensor_msgs::msg::PointField f;
+    f.name = name;
+    f.count = 1;
+    f.offset = f.name == "timestamp" ? 18 : base->fields.size() * 4;
+    f.datatype = f.offset == 18 ? 8 : 7;
+    base->fields.push_back(f);
+  }
+  for (size_t i = 0; i < base->width; ++i) {
+    auto* p = base->data.data() + 26 * i;
+    float values[] = {float(i) * .0625f, -float(i) * .0625f, float(i * i) * .001f, float(i)};
+    double stamp = i / 2;
+    std::memcpy(p, values, 16);
+    std::memcpy(p + 18, &stamp, 8);
+  }
+  auto body = std::make_shared<Cloud>(*base);
+  body->header.frame_id = "body";
+  for (size_t i = 0; i < body->width; ++i) {
+    float x = float(i) * .0625f + 1;
+    std::memcpy(body->data.data() + i * 26, &x, 4);
+  }
+  auto reordered = std::make_shared<Cloud>(*body);
+  std::swap_ranges(reordered->data.begin(), reordered->data.begin() + 26, reordered->data.begin() + 26);
+  for (auto storage : {Storage::Fixed32, Storage::Packed24}) {
+    auto encode = [&](GeometryCodec codec) {
+      return pack(
+          {"/base", "/subset", "/absent", "/body", "/reordered"}, {base, base, nullptr, body, reordered}, {0}, .001, {},
+          false, storage, codec);
+    };
+    auto fast = encode(GeometryCodec::FastRaw);
+    require(fast.entries.size() == 4 && fast.entries[1].payload[4] == 1);
+    require(fast.entries[2].mode == msg::Entry::DELTA && fast.entries[3].mode == msg::Entry::ZSTD);
+    auto raw = encode(GeometryCodec::Raw);
+    for (auto format : {Output::PointCloud2, Output::Fixed32, Output::Packed24}) {
+      require(decode(fast, {format}).clouds == decode(raw, {format}).clouds);
+    }
+    auto cloud = decode(fast, {Output::Fixed32}).clouds.at(0);
+    for (size_t i = 0; i < base->width; ++i) {
+      for (size_t j = 0; j < 3; ++j) {
+        float v;
+        int32_t q;
+        std::memcpy(&v, base->data.data() + i * 26 + j * 4, 4);
+        std::memcpy(&q, cloud.data.data() + i * 26 + j * 4, 4);
+        require(q == std::round(double(v) / .001));
+      }
+      require(!std::memcmp(base->data.data() + i * 26 + 12, cloud.data.data() + i * 26 + 12, 14));
+    }
+  }
+  float nan = std::numeric_limits<float>::quiet_NaN();
+  std::memcpy(body->data.data(), &nan, 4);
+  rejects(
+      [&] { pack({"/base", "/body"}, {base, body}, {0}, .001, {}, false, Storage::Fixed32, GeometryCodec::FastRaw); });
+}
+
 int main() {
+  fastRaw();
   auto a = std::make_shared<Cloud>();
   a->header.frame_id = "sensor";
   a->header.stamp.sec = 123;
@@ -91,6 +153,7 @@ int main() {
       return pack({"/a", "/b", "/empty"}, {a, changed, empty}, {0}, .25, origin, false, mode, codec);
     };
     require(encode(GeometryCodec::Raw) == *b);
+    require(unpack(encode(GeometryCodec::FastRaw)) == unpack(*b));
     auto predicted = encode(GeometryCodec::Predictive);
     require(predicted.version == b->version && predicted.entries[0] == wire.entries[0]);
     require(predicted.entries[1].mode == msg::Entry::DELTA && predicted.entries[2].mode == msg::Entry::ZSTD);

@@ -128,12 +128,17 @@ class BundleNode : public rclcpp::Node {
       }
       if (codec == "raw") {
         geometry_ = GeometryCodec::Raw;
+      } else if (codec == "fast_raw") {
+        if (storage != "fixed32" && storage != "packed24") {
+          throw std::invalid_argument("fast_raw requires fixed32 or packed24");
+        }
+        geometry_ = GeometryCodec::FastRaw;
       } else if (codec == "predictive") {
         geometry_ = GeometryCodec::Predictive;
       } else if (codec == "adaptive") {
         geometry_ = GeometryCodec::Adaptive;
       } else if (codec != "default") {
-        throw std::invalid_argument("Expected default, raw, predictive or adaptive geometry_codec");
+        throw std::invalid_argument("Expected default, raw, fast_raw, predictive or adaptive geometry_codec");
       }
       if (geometry_ != GeometryCodec::Default && (storage == "auto" || storage == "predictive")) {
         throw std::invalid_argument("Set coordinate_format when selecting geometry_codec");
