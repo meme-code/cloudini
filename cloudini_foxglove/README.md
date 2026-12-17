@@ -33,7 +33,7 @@ registers topic names at activation. To change the named views' input,
 change `inputTopics` in `src/BundleConverter.ts` and rebuild.
 
 The extension uses the fork's C++ decoder in WebAssembly for bundle
-versions 1–4. It caches one decoded bundle by message identity. The first
+versions 1–6 (including fixed32 and packed24 storage). It caches one decoded bundle by message identity. The first
 matching request decodes all present entries. Each bundle is limited to
 256 entries and 128 MiB of combined payload and decoded record data.
 Only the extension consumes these virtual topics. Use the ROS component
@@ -57,7 +57,7 @@ node test/converters.cjs
 ```
 
 Find the installable file in `release/`. The test invokes the built
-extension in a simulated web context with synthetic v1–v4 bundles.
+extension in a simulated web context with synthetic v1–v6 bundles.
 It optionally accepts a folder of native reference cases. Each case
 directory holds `bundle.json` with empty payload arrays, binary payloads
 `p0`, `p1`, etc. and native decoded PointCloud2 data files `0`, `1`, etc.

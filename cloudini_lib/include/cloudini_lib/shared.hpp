@@ -11,6 +11,9 @@
 #include "cloudini_lib/cloudini.hpp"
 
 namespace Cloudini::Shared {
+constexpr int32_t signed24(uint32_t value) {
+  return int32_t((value & 0xffffffu) ^ 0x800000u) - 0x800000;
+}
 using Cell = std::array<int32_t, 3>;
 using Bytes = std::vector<uint8_t>;
 enum class Backend { Auto, Portable, Neon, Avx2 };
@@ -126,7 +129,7 @@ class View {
   size_t count_;
 };
 
-// ROS-independent descriptor. payload includes the v4 trailer. owner must
+// ROS-independent descriptor. payload includes the grid trailer. owner must
 // keep the immutable bytes alive, for example a shared pointer to the bundle.
 enum class Codec : uint8_t { Cloudini = 0, Zstd = 1, Delta = 2 };
 struct Entry {
@@ -136,6 +139,7 @@ struct Entry {
   Codec codec = Codec::Cloudini;
   std::span<const uint8_t> payload;
   std::shared_ptr<const void> owner;
+  uint8_t plane_bytes = 0;  // v4 legacy, v5 four bytes, v6 three bytes per axis.
 };
 class Frame {
  public:

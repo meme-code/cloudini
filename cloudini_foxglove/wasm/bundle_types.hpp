@@ -22,7 +22,7 @@ struct PointCloud2 {
     std::string frame_id;
   } header;
   uint32_t width, height, point_step, row_step;
-  bool is_bigendian;
+  bool is_bigendian, is_dense;
   std::vector<PointField> fields;
   std::vector<uint8_t> data;
 };

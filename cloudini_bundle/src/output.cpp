@@ -24,7 +24,7 @@ int32_t checked(double q) {
 // Compact in place after the last dependent cloud has used the 32-bit base.
 void formatOutput(Cloud& c, Grid& grid, bool native, const Options& options) {
   const bool metric = options.mode == Output::PointCloud2;
-  if (metric && !grid.resolution) {
+  if (metric && (!grid.resolution || c.data.empty())) {
     return;
   }
   if (c.data.empty() && !c.point_step && c.fields.empty() && !metric) {

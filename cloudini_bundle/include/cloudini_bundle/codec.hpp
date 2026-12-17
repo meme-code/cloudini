@@ -16,6 +16,8 @@ struct Grid {
   double resolution = 0;
   Origin origin{};
 };
+// Encoder storage on the wire, independent of the decoder output format.
+enum class Storage { Auto, Float, Fixed32, Packed24 };
 enum class Output { PointCloud2, Fixed32, Packed24 };
 struct Options {
   Output mode = Output::PointCloud2;
@@ -28,13 +30,13 @@ struct Decoded {
 };
 msg::Bundle pack(
     const std::vector<std::string>& topics, const Clouds& clouds, const std::vector<size_t>& bases = {0},
-    double resolution = 0.0, Origin origin = {}, bool arithmetic = false);
+    double resolution = 0.0, Origin origin = {}, bool arithmetic = false, Storage storage = Storage::Auto);
 Decoded decode(const msg::Bundle& bundle, const Options& options = {});
 std::vector<Cloud> unpack(const msg::Bundle& bundle);
 // Only listed topics and their bases are decoded. Output follows bundle order.
 Decoded decodeSelected(const msg::Bundle& bundle, const std::vector<std::string>& topics, const Options& options = {});
 
-// Adapts a signed v4 ROS message without copying its compressed payload.
+// Adapts a signed v4-v6 ROS message without copying its compressed payload.
 class SharedBundle {
  public:
   explicit SharedBundle(msg::Bundle::ConstSharedPtr message);

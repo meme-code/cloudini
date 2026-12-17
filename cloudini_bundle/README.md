@@ -34,9 +34,63 @@ on both sides. Keep restored names separate from the encoder inputs.
 To publish just the obstacles, add `-p output_topics:="[/lidar/obstacles]"`
 to the decoder. Keep the full `topics` list. An empty selection publishes
 all topics. The node inflates only selected entries and their required bases.
-This works across bundle versions and uses the ordinary record decoder.
+This works across bundle versions. Versions 5 and 6 use shared views internally.
 In C++, `decodeSelected(bundle, names, options)` returns the matching entries
 in wire order, skipping absent optional topics.
+
+## Encoder storage on /cloudini/bundle
+
+Keep one `cloudini_bundle/msg/Bundle` topic and choose its representation
+on the **encoder** with `storage_mode`. Record only the bundle for these clouds.
+The decoder detects the version per message. Its independent `output_mode`
+still defaults to metric PointCloud2.
+
+| storage_mode | Version | Coordinate representation before compression |
+| --- | --- | --- |
+| auto (default) | 2, 3 or 4 | Existing lossless, XOR grid or predictive signed grid behavior |
+| float | 2 | Original FLOAT32 coordinates, zero resolution and origin |
+| fixed32 | 5 | Signed 24-bit cells in four bytes per axis |
+| packed24 | 6 | Same cells in three bytes per axis |
+
+```bash
+ros2 run cloudini_bundle bundle_node --ros-args \
+  -p topics:="[/livox/lidar, /lidar/points_ground, /lidar/points_obstacle]" \
+  -p storage_mode:=packed24 -p resolution:=0.001 -p origin:="[0.0, 0.0, 0.0]"
+ros2 bag record /cloudini/bundle
+```
+
+Run the recorder in a second terminal. For the launch file, pass
+`storage_mode:=fixed32 resolution:=0.001` or use `packed24`. In C++ pass
+`Storage::Fixed32` or `Storage::Packed24` as the final argument to `pack`.
+Upgrade readers before recording v5/v6, including Foxglove extension 1.7.0
+or newer. These new formats do not change the ROS message definitions.
+
+Both fixed modes require a positive metric resolution. The encoder computes
+`round((x-origin)/resolution)` once per axis directly into three INT32
+columns. At 1 mm spacing the grid rounding error is at most 0.5 mm per
+axis before float reconstruction. Nonfinite or out-of-range XYZ, unsupported
+layouts or conflicting residual settings reject the group. Use little-endian
+packed rows with leading scalar FLOAT32 XYZ at offsets 0, 4, 8 and at
+most 256 bytes per point. Original attributes stay in the source records.
+
+Independent entries use Zstd over byte planes. XYZ planes come first, axis
+by axis, least significant byte first, followed by one plane per original
+attribute or padding byte. The layout describes the original PointCloud2.
+Delta entries use the v4 reference format, signed ZigZag XYZ corrections and
+XOR attribute corrections. V6 wraps differences and reconstruction modulo
+2^24 to handle both signed endpoints. Both versions retain the v4 origin
+and resolution trailer. The version here refers to the bundle envelope,
+separate from the single-cloud Cloudini codec version.
+
+For an ordered exact subset the encoder can emit a bitmap directly if
+its compressed size including the delta header is at most one byte per
+selected point. Otherwise it compares independent and delta payload sizes.
+Packed24 saves three bytes per independent point before Zstd. Predictive
+v4 or fixed32 can produce smaller final messages. Compare serialized bytes
+and median thread CPU time per group with the recording fixtures using
+`build/cloudini_bundle/storage_benchmark --six /tmp/six/*.cdr` or
+`--obb /tmp/labels/*.cdr`. This measures encoding only, excluding ROS
+serialization, disk I/O and bag container overhead.
 
 ## ROS 2 composition
 
@@ -49,7 +103,7 @@ ros2 launch cloudini_bundle shared.launch.py \
   resolution:=0.001
 ```
 
-The launch defaults to lossless. Positive resolution enables signed v4.
+The launch defaults to lossless. With default storage, positive resolution enables signed v4.
 Override `bundle_topic` and `prefix` to change the transport and output
 names. For custom compositions use one plugin instance per mode, distinct
 node names, the standalone parameters and
@@ -96,7 +150,7 @@ It defaults to PointCloud2 and also accepts fixed32 and packed24 options.
 The ROS-independent API lives in [shared.hpp](../cloudini_lib/include/cloudini_lib/shared.hpp).
 Build a `Cloudini::Shared::Frame` from entries in wire order, with an owner
 for each compressed byte span. Views retain their columns after the frame
-is released. Native views require little-endian signed v4 grid entries,
+is released. Native views require little-endian signed v4–v6 grid entries,
 leading XYZ and a stride of 12 to 256 bytes. Use `decodeSelected` for legacy
 bundles, schema-free clouds and nonempty entries that fell back to lossless.
 
@@ -173,10 +227,10 @@ Fixed output requires little-endian leading scalar FLOAT32 XYZ (offsets
 reject the bundle before publication. Use metric output to retain nonfinite
 points exactly. A schema-free empty cloud remains empty.
 
-### Choosing the residual codec
+### Choosing the residual codec with automatic storage
 
 * `residual_mode:=xor` keeps the existing zero-origin v3 grid format. Lossless
-  encoding still uses v2. The decoder accepts v1 through v4.
+  encoding still uses v2. The decoder accepts v1 through v6.
 * With positive resolution, `residual_mode:=signed` or a nonzero encoder
   origin enables v4. Upgrade all readers first. V4 appends three little-endian
   binary64 origin values before the v3 spacing trailer. A zero spacing marks
@@ -192,7 +246,7 @@ points exactly. A schema-free empty cloud remains empty.
   the float bit patterns of grid cells and converts them at final output.
   Lossless floating-point inputs require initial quantization for fixed output.
 
-## Optional lossy XYZ compression
+## Optional lossy XYZ compression with automatic storage
 
 Set the encoder's `resolution` to the grid spacing in metres. The default
 `0.0` preserves the original bytes. A positive value applies to all eligible
@@ -286,7 +340,7 @@ increase the total size.
   and explicit fused multiply-adds. This mode requires little-endian
   IEEE-754 floats and doubles with default round-to-nearest. No TF or IMU
   is needed for decoding. The fit has no calibration meaning.
-* The ROS fields are unchanged. The decoder reads versions 1 through 4.
+* The ROS fields are unchanged. The decoder reads versions 1 through 6.
   Upgrade readers before deploying v2 writers. Each message is self-contained.
   Exact scan stamps remain required. Livox CustomMsg is unsupported.
 

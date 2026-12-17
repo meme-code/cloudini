@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0] - 2026-12-16
+
+Decode native INT32 SoA bundles with fixed32 and packed24 storage.
+
 ## [1.6.0] - 2026-12-16
 
 Added shared bundle decoding and configurable PointCloud2 views in the meme-code fork.

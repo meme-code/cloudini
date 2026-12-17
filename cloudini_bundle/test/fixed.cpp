@@ -1,3 +1,5 @@
+#include <zstd.h>
+
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -72,6 +74,38 @@ int main() {
     int32_t first = -4194240;
     require(!std::memcmp(adjusted.clouds.front().data.data(), &first, size));
     rejects([&] { decode(wire, {mode, .01}); });
+  }
+  for (auto mode : {Storage::Fixed32, Storage::Packed24}) {
+    size_t w = mode == Storage::Fixed32 ? 4 : 3;
+    auto changed = std::make_shared<Cloud>(*a);
+    std::memcpy(changed->data.data(), a->data.data() + 20, 4);
+    changed->data[33] ^= 1;
+    auto empty = std::make_shared<Cloud>();
+    auto b =
+        std::make_shared<msg::Bundle>(pack({"/a", "/b", "/empty"}, {a, changed, empty}, {0}, .25, origin, false, mode));
+    require(b->version == (w == 4 ? 5 : 6));
+    auto& e = b->entries[0];
+    require(e.mode == msg::Entry::ZSTD && b->entries[1].mode == msg::Entry::DELTA);
+    std::vector<uint8_t> planes(1024 * (3 * w + 8));
+    require(ZSTD_decompress(planes.data(), planes.size(), e.payload.data(), e.payload.size() - 32) == planes.size());
+    for (size_t j = 0; j < w; j++) {
+      for (size_t i = 0; i < 1024; i++) {
+        require(planes[j * 1024 + i] == uint8_t(uint32_t(cells[i % 8]) >> (8 * j)));
+      }
+    }
+    require(unpack(*b) == std::vector<Cloud>{*a, *changed, *empty});
+    require(decodeSelected(*b, {"/b"}).clouds.at(0) == *changed);
+    require(decodeShared(b).view("/b").columns().xyz[0][0] == 8388607);
+    for (auto out : {Output::Fixed32, Output::Packed24}) {
+      require(decode(*b, {out}).clouds[0] == decode(wire, {out}).clouds[0]);
+    }
+    auto same = std::make_shared<msg::Bundle>(pack({"/a", "/b"}, {a, a}, {0}, .25, origin, false, mode));
+    auto views = decodeShared(same);
+    require(same->entries[1].mode == msg::Entry::DELTA && same->entries[1].payload[4] == 1);
+    require(&views.view("/a").columns() == &views.view("/b").columns());
+    e.payload.erase(e.payload.begin());
+    rejects([&] { unpack(*b); });
+    rejects([&] { pack({"/a"}, {a}, {0}, .000001, origin, false, mode); });
   }
   auto padded = std::make_shared<Cloud>(*a);
   padded->data.insert(padded->data.begin() + a->row_step, 5, 11);

@@ -26,6 +26,7 @@ class BundleNode : public rclcpp::Node {
   std::chrono::milliseconds timeout_{100};
   Options options_;
   std::vector<std::string> selected_;
+  Storage storage_ = Storage::Auto;
   bool arithmetic_ = false;
   std::vector<rclcpp::Publisher<msg::FixedCloud>::SharedPtr> fixed_;
   double resolution_ = 0;
@@ -36,7 +37,8 @@ class BundleNode : public rclcpp::Node {
     try {
       publisher_->publish(
           std::make_unique<Bundle>(pack(
-              topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_)));
+              topics_, group.mapped().clouds, bases_, resolution_, options_.origin.value_or(Origin{}), arithmetic_,
+              storage_)));
     } catch (const std::exception& e) {
       RCLCPP_ERROR(get_logger(), "Encoding failed: %s", e.what());
     }
@@ -114,7 +116,18 @@ class BundleNode : public rclcpp::Node {
       options_.origin = Origin{origin[0], origin[1], origin[2]};
     }
     if (mode == "encode") {
-      auto residual = declare_parameter<std::string>("residual_mode", "xor");
+      auto storage = declare_parameter<std::string>("storage_mode", "auto");
+      if (storage == "float") {
+        storage_ = Storage::Float;
+      } else if (storage == "fixed32") {
+        storage_ = Storage::Fixed32;
+      } else if (storage == "packed24") {
+        storage_ = Storage::Packed24;
+      } else if (storage != "auto") {
+        throw std::invalid_argument("Expected auto, float, fixed32 or packed24 storage_mode");
+      }
+      bool fixed = storage_ == Storage::Fixed32 || storage_ == Storage::Packed24;
+      auto residual = declare_parameter<std::string>("residual_mode", fixed ? "signed" : "xor");
       if (residual != "xor" && residual != "signed") {
         throw std::runtime_error("Expected xor or signed");
       }
@@ -141,6 +154,12 @@ class BundleNode : public rclcpp::Node {
       resolution_ = declare_parameter<double>("resolution", 0.0);
       if (!std::isfinite(resolution_) || resolution_ < 0) {
         throw std::runtime_error("Expected finite nonnegative resolution in metres");
+      }
+      if (fixed && (!arithmetic_ || resolution_ <= 0)) {
+        throw std::invalid_argument("Fixed storage requires signed residuals and positive resolution");
+      }
+      if (storage_ == Storage::Float && (resolution_ != 0 || options_.origin.value_or(Origin{}) != Origin{})) {
+        throw std::invalid_argument("float storage requires zero resolution and origin");
       }
       auto ms = declare_parameter<int>("timeout_ms", 100);
       auto capacity = declare_parameter<int>("max_pending", 16);

@@ -43,17 +43,17 @@ assert.deepEqual(
 );
 assert.equal(select({ message: { version: 2, entries: [base] } }), undefined);
 assert.throws(() => first({ version: 2, entries: [base, { ...delta, payload: raw }] }));
-assert.throws(() => first({ version: 5, entries: [base] }));
+assert.throws(() => first({ version: 7, entries: [base] }));
 assert.deepEqual(Buffer.from(first({ ...message }).data), raw);
-for (const version of [3, 4]) {
-  const cells = Buffer.alloc(12);
+for (const version of [3, 4, 5, 6]) {
+  const cells = Buffer.alloc(version === 6 ? 9 : 12);
   const trailer = Buffer.alloc(version === 3 ? 8 : 32);
   trailer.writeDoubleLE(0.125, trailer.length - 8);
   if (version === 3) {
     cells.writeFloatLE(8);
   } else {
     trailer.writeDoubleLE(2);
-    cells.writeInt32LE(-8);
+    cells.writeIntLE(-8, 0, version === 6 ? 3 : 4);
   }
   const entries = [
     { ...base, payload: Buffer.concat([zstdCompressSync(cells), trailer]) },

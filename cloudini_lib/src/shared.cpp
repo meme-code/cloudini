@@ -18,7 +18,7 @@ namespace {
 using Span = std::span<const uint8_t>;
 void valid(bool ok) {
   if (!ok) {
-    throw std::runtime_error("Malformed or unsupported v4 grid entry");
+    throw std::runtime_error("Malformed or unsupported signed grid entry");
   }
 }
 template <class T>
@@ -62,6 +62,30 @@ std::shared_ptr<Columns> allocate(const EncodingInfo& info, size_t n) {
   return c;
 }
 void readBase(const Entry& e, Span payload, Columns& c) {
+  if (e.plane_bytes) {
+    valid(e.codec == Codec::Zstd);
+    const size_t w = e.plane_bytes, n = c.size();
+    auto data = inflate(payload, n * (c.stride - 12 + 3 * w));
+    for (size_t a = 0; a < 3; ++a) {
+      for (size_t i = 0; i < n; ++i) {
+        uint32_t u = 0;
+        for (size_t b = 0; b < w; ++b) {
+          u |= uint32_t(data[(a * w + b) * n + i]) << (8 * b);
+        }
+        c.xyz[a][i] = w == 3 ? signed24(u) : std::bit_cast<int32_t>(u);
+      }
+    }
+    for (auto& col : c.attributes) {
+      size_t width = SizeOf(col.field.type);
+      for (size_t b = 0; b < width; ++b) {
+        size_t offset = (col.field.offset - 12 + 3 * w + b) * n;
+        for (size_t i = 0; i < n; ++i) {
+          col.bytes[i * width + b] = data[offset + i];
+        }
+      }
+    }
+    return;
+  }
   if (e.codec == Codec::Zstd) {
     auto raw = inflate(payload, c.size() * c.stride);
     for (size_t i = 0; i < c.size(); ++i) {
@@ -112,7 +136,9 @@ View derive(const Entry& e, Span payload, const View& parent, size_t count) {
     m = take<decltype(m)>(payload);
   }
   size_t prefix = mask ? (base.size() + 7) / 8 : 4 * count;
-  auto data = inflate(payload, prefix + (residual ? count * e.info.point_step : 0));
+  const size_t axisBytes = e.plane_bytes == 3 ? 3 : 4;
+  const size_t omitted = 3 * (4 - axisBytes);
+  auto data = inflate(payload, prefix + (residual ? count * (e.info.point_step - omitted) : 0));
   bool exact =
       !affine && !residual && base.stride == e.info.point_step && e.info.fields.size() == 3 + base.attributes.size();
   for (size_t a = 0; exact && a < base.attributes.size(); ++a) {
@@ -172,10 +198,13 @@ View derive(const Entry& e, Span payload, const View& parent, size_t count) {
         }
       }
       uint32_t u = 0;
-      for (int b = 0; b < 4; ++b) {
-        u |= uint32_t(byte(4 * a + b, i)) << (8 * b);
+      for (size_t b = 0; b < axisBytes; ++b) {
+        u |= uint32_t(byte(axisBytes * a + b, i)) << (8 * b);
       }
       int64_t x = pred + ((u & 1) ? -int64_t(u >> 1) - 1 : int64_t(u >> 1));
+      if (axisBytes == 3) {
+        x = signed24(uint32_t(x));
+      }
       valid(x >= -8388608 && x <= 8388607);
       dst->xyz[a][i] = int32_t(x);
     }
@@ -195,7 +224,7 @@ View derive(const Entry& e, Span payload, const View& parent, size_t count) {
       auto pos = col.field.offset + b;
       for (size_t i = 0; i < count; ++i) {
         auto original = ids[i] != literal && source[pos] ? source[pos][pitch[pos] * ids[i]] : 0;
-        col.bytes[width * i + b] = original ^ byte(pos, i);
+        col.bytes[width * i + b] = original ^ byte(pos - omitted, i);
       }
     }
   }
@@ -219,7 +248,7 @@ struct Frame::State {
       v = take<double>(tail);
     }
     grid.resolution = take<double>(tail);
-    if (!n && !grid.resolution) {
+    if (!e.plane_bytes && !n && !grid.resolution) {
       // Empty entries use the lossless fallback. Inherit the scan spacing.
       grid.resolution = .001;
       for (auto& other : entries) {
@@ -236,7 +265,9 @@ struct Frame::State {
     valid(grid.resolution > 0 && std::isfinite(grid.resolution));
     if (e.codec == Codec::Delta) {
       auto b = take<uint32_t>(payload);
-      valid(b < i && entries[b].codec != Codec::Delta && e.stamp == entries[b].stamp);
+      valid(
+          b < i && e.plane_bytes == entries[b].plane_bytes && entries[b].codec != Codec::Delta &&
+          e.stamp == entries[b].stamp);
       auto parent = get(b);
       valid(grid == parent.grid());
       cache[i] = derive(e, payload, parent, n);
@@ -252,6 +283,7 @@ Frame::Frame(std::vector<Entry> entries) : state_(std::make_shared<State>()) {
   valid(std::endian::native == std::endian::little && !entries.empty());
   std::set<std::string> names;
   for (auto& e : entries) {
+    valid(!e.plane_bytes || e.plane_bytes == 3 || e.plane_bytes == 4);
     valid(e.owner && !e.topic.empty() && names.insert(e.topic).second);
   }
   state_->entries = std::move(entries);

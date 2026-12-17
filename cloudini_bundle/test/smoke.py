@@ -30,9 +30,10 @@ def stop(process):
 
 def run(stack):
     fixed = next((m for m in ("fixed32", "packed24") if "--"+m in sys.argv), None)
+    storage = next((a.split("=")[1] for a in sys.argv if a.startswith("--storage=")), "auto")
     selected = "--selected" in sys.argv
     wanted = [1, 4] if selected else list(range(5))
-    lossy = fixed or "--lossy" in sys.argv
+    lossy = storage in ("fixed32", "packed24") or fixed or "--lossy" in sys.argv
     rclpy.init(args=[])
     stack.callback(rclpy.shutdown)
     node = rclpy.create_node("bundle_test")
@@ -48,11 +49,15 @@ def run(stack):
                                      stdout=log, stderr=log)
         stack.callback(container.wait, timeout=5)
         stack.callback(os.killpg, container.pid, signal.SIGINT)
+        wait_for(node, lambda: any(name == "/test_container/_container/load_node"
+                                   for name, _ in node.get_service_names_and_types()))
     for mode in ["encode", "decode"]:
         extra = []
         if fixed:
             extra = (["-p", "origin:=[1.0, -2.0, 3.0]", "-p", "residual_mode:=signed"]
                      if mode == "encode" else ["-p", "output_mode:=" + fixed])
+        if mode == "encode":
+            extra += ["-p", "storage_mode:=" + storage]
         if selected and mode == "decode":
             extra += ["-p", "output_topics:=[/filtered,/ground]"]
         parameters = [
@@ -120,9 +125,10 @@ def run(stack):
         verify(received[i][0])
     if selected:
         assert all(not node.count_publishers("/restored" + t) for i, t in enumerate(topics) if i not in wanted)
-    assert [e.mode for e in bundles[0].entries] == [Entry.CLOUDINI, Entry.DELTA, Entry.DELTA, Entry.CLOUDINI, Entry.DELTA]
+    independent = Entry.ZSTD if storage in ("fixed32", "packed24") else Entry.CLOUDINI
+    assert [e.mode for e in bundles[0].entries] == [independent, Entry.DELTA, Entry.DELTA, independent, Entry.DELTA]
     assert bundles[0].entries[4].payload[0] == 3
-    assert bundles[0].version == (4 if fixed else 3 if lossy else 2)
+    assert bundles[0].version == {"fixed32": 5, "packed24": 6}.get(storage, 4 if fixed else 3 if lossy else 2)
     scan.header.stamp.sec = expected.header.stamp.sec = 2
     pubs[1].publish(scan)
     wait_for(node, lambda: len(bundles) == 2 and len(received[1]) == 2)

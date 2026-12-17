@@ -18,16 +18,18 @@ Eigen::Vector3d read(const uint8_t* p, const Offsets& xyz) {
 }  // namespace
 // Estimate a predictor, never a calibration. Deskew and fit errors remain in the residual.
 std::optional<Transform> fit(
-    const Cloud& base, const Cloud& target, const std::vector<uint32_t>& refs, const Offsets& xyz,
-    const Offsets& dest) {
+    const Cloud& base, const Cloud& target, const std::vector<uint32_t>& refs, const Offsets& xyz, const Offsets& dest,
+    const Axes* from, const Axes* to) {
   Eigen::Matrix4d normal = Eigen::Matrix4d::Zero();
   Eigen::Matrix<double, 4, 3> rhs = Eigen::Matrix<double, 4, 3>::Zero();
   for (size_t i = 0; i < refs.size(); ++i) {
     if (!refs[i]) {
       continue;
     }
-    auto x = read(base.data.data() + size_t(refs[i] - 1) * base.point_step, xyz);
-    auto y = read(target.data.data() + i * target.point_step, dest);
+    auto column = [](const Axes& cells, size_t j) { return Eigen::Vector3d(cells[0][j], cells[1][j], cells[2][j]); };
+    size_t j = refs[i] - 1;
+    auto x = from ? column(*from, j) : read(base.data.data() + j * base.point_step, xyz);
+    auto y = to ? column(*to, i) : read(target.data.data() + i * target.point_step, dest);
     if (!x.allFinite() || !y.allFinite()) {
       continue;
     }
